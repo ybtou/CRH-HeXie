@@ -191,4 +191,12 @@ public class BlockEntitiesInit {
                     BuiltInRegistries.BLOCK.stream().filter(block -> block instanceof CustomRenderedDoorBlock)
                             .toArray(Block[]::new)).build(null));
 
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<willow.train.hexie.world.blockentity.freeplace.FreePlaceBlockEntity>>
+            FREE_PLACE = BLOCK_ENTITIES.register(
+            "free_place",
+            () -> BlockEntityType.Builder.of(
+                    willow.train.hexie.world.blockentity.freeplace.FreePlaceBlockEntity::new,
+                    BuiltInRegistries.BLOCK.stream().filter(block -> block instanceof willow.train.hexie.world.blocks.freeplace.FreePlaceBlock)
+                            .toArray(Block[]::new)).build(null));
+
 }

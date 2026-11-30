@@ -1,11 +1,13 @@
 package willow.train.hexie.ui.bridge;
 
+import javax.annotation.Nullable;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
@@ -20,6 +22,7 @@ import willow.train.hexie.ui.flow.CarriageFlowClient;
 import willow.train.hexie.ui.hud.HudFonts;
 import willow.train.hexie.ui.menu.MenuInit;
 import willow.train.hexie.ui.screens.base.TextInputScreen;
+import willow.train.hexie.ui.screens.board.CarriageBoardScreen;
 import willow.train.hexie.ui.screens.carriage.CarriageMarkingScreen;
 import willow.train.hexie.ui.screens.carriage.CarriageNumberScreen;
 import willow.train.hexie.ui.screens.carriage.HeadNumberScreen;
@@ -144,7 +147,27 @@ final class ClientCarriageUi implements ClientCarriageUiBridge {
     @Override
     public DrivingConsoleClientOperations drivingConsoleClient() { return drivingConsoleClient; }
 
-    private static final HXInventoryEventsOperations hxInventoryEvents = HXInventoryEvents::captureLegacyScroll;
+    private static final HXInventoryEventsOperations hxInventoryEvents = new HXInventoryEventsOperations() {
+        @Override
+        public void captureLegacyScroll(CreativeModeInventoryScreen screen) {
+            HXInventoryEvents.captureLegacyScroll(screen);
+        }
+
+        @Override
+        public void applySectionedTabLayout(CreativeModeInventoryScreen screen, CreativeModeTab tab) {
+            HXInventoryEvents.applySectionedTabLayout(screen, tab);
+        }
+
+        @Override
+        public void renderSectionBanners(CreativeModeInventoryScreen screen, GuiGraphics guiGraphics) {
+            HXInventoryEvents.renderSectionBanners(screen, guiGraphics);
+        }
+
+        @Override
+        public boolean isSectionBannerSlot(Screen screen, @Nullable Slot slot) {
+            return HXInventoryEvents.isSectionBannerSlot(screen, slot);
+        }
+    };
 
     @Override
     public HXInventoryEventsOperations hxInventoryEvents() { return hxInventoryEvents; }
@@ -165,6 +188,11 @@ final class ClientCarriageUi implements ClientCarriageUiBridge {
     }
 
     @Override
+    public boolean consumePostCloseCameraGuard(double horizontal, double vertical) {
+        return TextInputScreen.consumePostCloseCameraGuard(horizontal, vertical);
+    }
+
+    @Override
     public void registerMenuScreens(RegisterMenuScreensEvent event) {
         registerScreens(event);
     }
@@ -182,5 +210,6 @@ final class ClientCarriageUi implements ClientCarriageUiBridge {
         event.register(MenuInit.TRAIN_SPEED_SIGN_EDIT_MENU.get(), TrainSpeedSignEditScreen::new);
         event.register(MenuInit.TICKET_VENDOR_MENU.get(), TicketVendorScreen::new);
         event.register(MenuInit.STANDARD_TRACK_PAVING_MENU.get(), StandardTrackPavingScreen::new);
+        event.register(MenuInit.CARRIAGE_BOARD_MENU.get(), CarriageBoardScreen::new);
     }
 }

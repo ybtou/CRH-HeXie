@@ -100,6 +100,8 @@ public interface BlockEntityViews {
         CouplingBridge.CouplerAdapterView removeOuter();
         void saveAdditional(CompoundTag tag, HolderLookup.Provider registries);
         void loadAdditional(CompoundTag tag, HolderLookup.Provider registries);
+        default CompoundTag endFaceMarkings() { return new CompoundTag(); }
+        default void setEndFaceMarkings(CompoundTag tag) {}
         default BlockEntity asBlockEntity() { return (BlockEntity) this; }
     }
 
@@ -241,6 +243,12 @@ public interface BlockEntityViews {
         void updateSecondEnd(boolean value);
         void updateDepot(String bureau, String depot, boolean visible);
         float wiperAngle(int side, float partialTick);
+        default BlockEntity asBlockEntity() { return (BlockEntity) this; }
+    }
+
+    interface FreePlaceBlockEntityView {
+        willow.train.hexie.core.freeplace.FreePlaceConfig config();
+        void setConfig(willow.train.hexie.core.freeplace.FreePlaceConfig config);
         default BlockEntity asBlockEntity() { return (BlockEntity) this; }
     }
 

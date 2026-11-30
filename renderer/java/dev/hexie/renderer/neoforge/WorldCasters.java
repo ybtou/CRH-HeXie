@@ -7,14 +7,20 @@ import java.util.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.BasePressurePlateBlock;
+import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CarpetBlock;
 import net.minecraft.world.level.block.CrossCollisionBlock;
+import net.minecraft.world.level.block.DiodeBlock;
 import net.minecraft.world.level.block.HalfTransparentBlock;
 import net.minecraft.world.level.block.IronBarsBlock;
 import net.minecraft.world.level.block.LanternBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.RedStoneWireBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TorchBlock;
 import net.minecraft.world.level.block.WallTorchBlock;
@@ -33,11 +39,57 @@ import net.neoforged.neoforge.common.Tags;
  * exact world-space triangles for static carriage shells, custom-cut windows, and moving Create trains.
  */
 final class WorldCasters {
-    private static final int MAX_FORWARD_LAMPS = 128;
-    private static final int MAX_BOXES = 8192;
-    private static final int MAX_TRIANGLES = 16384;
-    private static final int SECTION_RADIUS_XZ = 2; // 5x5 chunks = 80x80 blocks
-    private static final int SECTION_RADIUS_Y = 1;  // 3 sections = 48 blocks tall
+    private static final int MAX_FORWARD_LAMPS = 1024;
+    private static final int MAX_BOXES = 65536;
+    private static final int MAX_TRIANGLES = 196608;
+    private static final int SECTION_RADIUS_XZ = 8; // 17x17 chunks = 272x272 blocks (covers full 256x96x256 3D light grid!)
+    private static final int SECTION_RADIUS_Y = 3;  // 7 sections = 112 blocks tall
+    private static final int MAX_NEW_SECTIONS_PER_FRAME = 20;
+
+    private static final int STRIP_CLUSTER_SPAN = 2;
+
+    private record StripEmitter(BlockState state, int lx, int ly, int lz, int wx, int wy, int wz,
+                                int emission, boolean isCeilingRoof, double ceilingY) {}
+
+    private static final class StripCluster {
+        final BlockState state;
+        final Block block;
+        final int ly, wy;
+        final boolean isCeilingRoof;
+        final long idPos;
+        int minLx, maxLx, minLz, maxLz;
+        int repLx, repLz;
+        int maxEmission;
+        double sumX, sumY, sumZ;
+        int count;
+        final List<StripEmitter> members = new ArrayList<>(4);
+
+        StripCluster(StripEmitter first) {
+            this.state = first.state;
+            this.block = first.state.getBlock();
+            this.ly = first.ly;
+            this.wy = first.wy;
+            this.isCeilingRoof = first.isCeilingRoof;
+            this.idPos = BlockPos.asLong(first.wx, first.wy, first.wz);
+            this.minLx = this.maxLx = this.repLx = first.lx;
+            this.minLz = this.maxLz = this.repLz = first.lz;
+            this.maxEmission = first.emission;
+            add(first);
+        }
+
+        void add(StripEmitter e) {
+            if (e.lx < minLx) minLx = e.lx;
+            if (e.lx > maxLx) maxLx = e.lx;
+            if (e.lz < minLz) minLz = e.lz;
+            if (e.lz > maxLz) maxLz = e.lz;
+            if (e.emission > maxEmission) maxEmission = e.emission;
+            sumX += e.wx + 0.5;
+            sumY += e.wy + (e.isCeilingRoof ? e.ceilingY : 0.5);
+            sumZ += e.wz + 0.5;
+            count++;
+            members.add(e);
+        }
+    }
 
     private record CachedSection(int secX, int secY, int secZ,
                                  List<ForwardLight.Box> boxes,
@@ -48,18 +100,40 @@ final class WorldCasters {
         }
     }
 
+    private final GpuShadowMap shadowMap = new GpuShadowMap();
     private final Map<Long, CachedSection> sectionCache = new HashMap<>();
     private final Set<Long> dirtySections = new HashSet<>();
+    private List<ForwardLight.Box> cachedBoxes = List.of();
+    private List<GpuShadowMap.GeometryRange> cachedBoxRanges = List.of();
+    private long cachedBoxSignature = Long.MIN_VALUE;
     private List<ForwardLight.Lamp> emitters = List.of(), nearest = List.of();
     private List<ForwardLight.CasterTri> terrainExtraTris = List.of();
+    private List<GpuShadowMap.GeometryRange> terrainExtraTriRanges = List.of();
+    private List<ForwardLight.CasterTri> cachedStaticTris = List.of();
+    private List<GpuShadowMap.GeometryRange> cachedStaticTriRanges = List.of();
     private Vec rankedCenter;
-    private ForwardLight.BoxTree terrainTree = ForwardLight.buildBoxTree(List.of());
-    private ForwardLight.TriTree cachedTriTree = ForwardLight.EMPTY_TRI_TREE;
     private long cachedTriSignature = Long.MIN_VALUE;
     private ClientLevel previous;
     private int lastCenterSecX = Integer.MIN_VALUE, lastCenterSecY = Integer.MIN_VALUE, lastCenterSecZ = Integer.MIN_VALUE;
     private long lastSectionRevision = Long.MIN_VALUE;
     private long lastMemoryBytes;
+
+    void dispose() {
+        shadowMap.dispose();
+        sectionCache.clear();
+        dirtySections.clear();
+        cachedBoxes = List.of();
+        cachedBoxRanges = List.of();
+        cachedStaticTris = List.of();
+        cachedStaticTriRanges = List.of();
+        terrainExtraTris = List.of();
+        terrainExtraTriRanges = List.of();
+        emitters = List.of();
+        nearest = List.of();
+        cachedBoxSignature = Long.MIN_VALUE;
+        cachedTriSignature = Long.MIN_VALUE;
+        previous = null;
+    }
 
     void prepare(ClientLevel level, RendererBackend.Snapshot scene, WorldLightVolume volume,
                  RenderSettings settings, boolean sable, int rayBudget) {
@@ -139,25 +213,31 @@ final class WorldCasters {
         int minSecY = Math.max(level.getMinSection(), centerSecY - SECTION_RADIUS_Y);
         int maxSecY = Math.min(level.getMaxSection() - 1, centerSecY + SECTION_RADIUS_Y);
 
-        // Scan ONLY missing or dirty 16x16x16 sections (placing/breaking 1 torch rescans ONLY 1 section!)
-        for (int sx = centerSecX - SECTION_RADIUS_XZ; sx <= centerSecX + SECTION_RADIUS_XZ; sx++) {
-            for (int sz = centerSecZ - SECTION_RADIUS_XZ; sz <= centerSecZ + SECTION_RADIUS_XZ; sz++) {
-                if (!level.hasChunk(sx, sz)) continue;
-                LevelChunkSection[] sections = level.getChunk(sx, sz).getSections();
-                for (int sy = minSecY; sy <= maxSecY; sy++) {
-                    long key = ClientRenderState.packSectionKey(sx, sy, sz);
-                    if (sectionCache.containsKey(key)) continue;
-                    int idx = level.getSectionIndexFromSectionY(sy);
-                    LevelChunkSection sec = (idx >= 0 && idx < sections.length) ? sections[idx] : null;
-                    CachedSection built = scanSection(level, sec, sx, sy, sz);
-                    sectionCache.put(key, built);
-                    cacheChanged = true;
+        // Scan ONLY missing or dirty 16x16x16 sections (rate-limited when flying fast so chunk streaming never stutters!)
+        int scannedThisFrame = 0;
+        for (int radius = 0; radius <= SECTION_RADIUS_XZ && scannedThisFrame < MAX_NEW_SECTIONS_PER_FRAME; radius++) {
+            for (int sx = centerSecX - radius; sx <= centerSecX + radius && scannedThisFrame < MAX_NEW_SECTIONS_PER_FRAME; sx++) {
+                for (int sz = centerSecZ - radius; sz <= centerSecZ + radius && scannedThisFrame < MAX_NEW_SECTIONS_PER_FRAME; sz++) {
+                    if (radius > 0 && Math.abs(sx - centerSecX) != radius && Math.abs(sz - centerSecZ) != radius) continue;
+                    if (!level.hasChunk(sx, sz)) continue;
+                    LevelChunkSection[] sections = level.getChunk(sx, sz).getSections();
+                    for (int sy = minSecY; sy <= maxSecY; sy++) {
+                        long key = ClientRenderState.packSectionKey(sx, sy, sz);
+                        if (sectionCache.containsKey(key)) continue;
+                        int idx = level.getSectionIndexFromSectionY(sy);
+                        LevelChunkSection sec = (idx >= 0 && idx < sections.length) ? sections[idx] : null;
+                        CachedSection built = scanSection(level, sec, sx, sy, sz);
+                        sectionCache.put(key, built);
+                        cacheChanged = true;
+                        scannedThisFrame++;
+                        if (scannedThisFrame >= MAX_NEW_SECTIONS_PER_FRAME) break;
+                    }
                 }
             }
         }
 
         // Evict sections far outside the active window
-        if (windowChanged && sectionCache.size() > 128) {
+        if (windowChanged && sectionCache.size() > 2600) {
             sectionCache.entrySet().removeIf(e -> {
                 CachedSection s = e.getValue();
                 return Math.abs(s.secX - centerSecX) > SECTION_RADIUS_XZ + 1
@@ -168,8 +248,8 @@ final class WorldCasters {
 
         if (cacheChanged) {
             ClientRenderState.timings.terrainScans++;
-            // Order active sections nearest-first so even in dense stations, the closest boxes & emitters always win!
-            var activeSections = new ArrayList<CachedSection>(75);
+            // Order active sections nearest-first so near shadow geometry & emitters always get highest priority!
+            var activeSections = new ArrayList<CachedSection>(256);
             for (int sx = centerSecX - SECTION_RADIUS_XZ; sx <= centerSecX + SECTION_RADIUS_XZ; sx++) {
                 for (int sz = centerSecZ - SECTION_RADIUS_XZ; sz <= centerSecZ + SECTION_RADIUS_XZ; sz++) {
                     for (int sy = minSecY; sy <= maxSecY; sy++) {
@@ -188,29 +268,52 @@ final class WorldCasters {
                 return dx * dx + dy * dy + dz * dz;
             }));
 
-            var allBoxes = new ArrayList<ForwardLight.Box>(1024);
+            var allBoxes = new ArrayList<ForwardLight.Box>(2048);
+            var allBoxRanges = new ArrayList<GpuShadowMap.GeometryRange>(activeSections.size());
             var allEmitters = new ArrayList<ForwardLight.Lamp>(64);
-            var allExtraTris = new ArrayList<ForwardLight.CasterTri>(64);
+            var allExtraTris = new ArrayList<ForwardLight.CasterTri>(128);
+            var allExtraTriRanges = new ArrayList<GpuShadowMap.GeometryRange>(64);
             for (var cs : activeSections) {
-                if (allBoxes.size() < boxLimit) {
-                    int take = Math.min(cs.boxes.size(), boxLimit - allBoxes.size());
+                float sx0 = cs.secX << 4, sy0 = cs.secY << 4, sz0 = cs.secZ << 4;
+                if (!cs.boxes.isEmpty() && allBoxes.size() < boxLimit) {
+                    int first = allBoxes.size();
+                    int take = Math.min(cs.boxes.size(), boxLimit - first);
                     for (int i = 0; i < take; i++) allBoxes.add(cs.boxes.get(i));
+                    if (take > 0) {
+                        allBoxRanges.add(new GpuShadowMap.GeometryRange(
+                                first, take, sx0, sy0, sz0, sx0 + 16f, sy0 + 16f, sz0 + 16f));
+                    }
                 }
                 allEmitters.addAll(cs.emitters);
-                if (allExtraTris.size() < MAX_TRIANGLES) {
-                    int take = Math.min(cs.extraTris.size(), MAX_TRIANGLES - allExtraTris.size());
+                if (!cs.extraTris.isEmpty() && allExtraTris.size() < MAX_TRIANGLES) {
+                    int firstTri = allExtraTris.size();
+                    int take = Math.min(cs.extraTris.size(), MAX_TRIANGLES - firstTri);
                     for (int i = 0; i < take; i++) allExtraTris.add(cs.extraTris.get(i));
+                    if (take > 0) {
+                        // Pad extra-tri section AABB by 1 block for overhanging custom block models (e.g. ceiling/roof trim)
+                        allExtraTriRanges.add(new GpuShadowMap.GeometryRange(
+                                firstTri * 3, take * 3,
+                                sx0 - 1f, sy0 - 1f, sz0 - 1f, sx0 + 17f, sy0 + 17f, sz0 + 17f));
+                    }
                 }
             }
-            terrainTree = ForwardLight.buildBoxTree(allBoxes);
+            cachedBoxes = allBoxes.isEmpty() ? List.of() : List.copyOf(allBoxes);
+            cachedBoxRanges = allBoxRanges.isEmpty() ? List.of() : List.copyOf(allBoxRanges);
+            cachedBoxSignature++;
             emitters = allEmitters.isEmpty() ? List.of() : List.copyOf(allEmitters);
             boolean extraChanged = allExtraTris.size() != terrainExtraTris.size() || !allExtraTris.equals(terrainExtraTris);
             if (extraChanged) {
                 terrainExtraTris = allExtraTris.isEmpty() ? List.of() : List.copyOf(allExtraTris);
+                terrainExtraTriRanges = allExtraTriRanges.isEmpty() ? List.of() : List.copyOf(allExtraTriRanges);
                 cachedTriSignature = Long.MIN_VALUE;
             }
             rankedCenter = null;
         }
+
+        var dynamicMeshes = new ArrayList<ClientRenderState.DynamicShadowMesh>();
+        var dynamicLamps = new ArrayList<ForwardLight.Lamp>();
+        float partial = scene != null ? scene.frame().partialTick() : 0.0f;
+        ClientRenderState.collectDynamicShadowMeshes(level, focus, partial, dynamicMeshes, dynamicLamps);
 
         var lamps = new ArrayList<ForwardLight.Lamp>();
         if (scene != null) {
@@ -223,16 +326,8 @@ final class WorldCasters {
                 if (lamps.size() >= maxActive) break;
             }
         }
-        float partial = scene != null ? scene.frame().partialTick() : 0.0f;
+        lamps.addAll(dynamicLamps);
         var sun = daylight(level, partial);
-
-        var dynamicTris = new ArrayList<ForwardLight.CasterTri>();
-        var dynamicLamps = new ArrayList<ForwardLight.Lamp>();
-        long dynSig = ClientRenderState.collectDynamicCasterTriangles(level, focus, partial, MAX_TRIANGLES, dynamicTris, dynamicLamps);
-        for (var dl : dynamicLamps) {
-            if (lamps.size() >= maxActive) break;
-            lamps.add(dl);
-        }
 
         if (lamps.size() < maxActive && !emitters.isEmpty()) {
             Vec quantizedFocus = new Vec(Math.floor(focus.x() / 4.0) * 4.0, Math.floor(focus.y() / 4.0) * 4.0, Math.floor(focus.z() / 4.0) * 4.0);
@@ -247,9 +342,12 @@ final class WorldCasters {
             }
             lamps.addAll(nearest.subList(0, Math.min(nearest.size(), maxActive - lamps.size())));
         }
-        if (lamps.isEmpty() && sun == ForwardLight.Sun.OFF) {
-            ForwardLight.clear();
-            return;
+        if (lamps.size() > 1) {
+            final Vec lampFocus = focus;
+            lamps.sort(Comparator.comparingDouble(l -> {
+                Vec d = l.position().minus(lampFocus);
+                return d.dot(d);
+            }));
         }
 
         double winMinX = (centerSecX - SECTION_RADIUS_XZ) << 4;
@@ -259,16 +357,15 @@ final class WorldCasters {
         double winMaxY = ((maxSecY + 1) << 4);
         double winMaxZ = ((centerSecZ + SECTION_RADIUS_XZ + 1) << 4);
 
-        ForwardLight.TriTree triTree = ForwardLight.EMPTY_TRI_TREE;
         boolean hasSections = scene != null && !scene.sections().isEmpty();
-        if (hasSections || !terrainExtraTris.isEmpty() || !dynamicTris.isEmpty()) {
+        if (hasSections || !terrainExtraTris.isEmpty()) {
             long triSig = 17L;
-            triSig = triSig * 31L + centerSecX;
-            triSig = triSig * 31L + centerSecY;
-            triSig = triSig * 31L + centerSecZ;
             triSig = triSig * 31L + terrainExtraTris.size();
-            triSig = triSig * 31L + dynSig;
-            record SectionCand(long group, RendererBackend.Section section, Pose pose, double dist2) {}
+            if (!terrainExtraTris.isEmpty()) {
+                triSig = triSig * 31L + terrainExtraTris.getFirst().triangle().id();
+                triSig = triSig * 31L + terrainExtraTris.getLast().triangle().id();
+            }
+            record SectionCand(long group, RendererBackend.Section section, Pose pose, AABB box, double dist2) {}
             var cands = new ArrayList<SectionCand>();
             var focusVec3 = new Vec3(focus.x(), focus.y(), focus.z());
             if (hasSections) {
@@ -283,7 +380,7 @@ final class WorldCasters {
                         continue;
                     }
                     double d2 = box == null ? 0.0 : box.distanceToSqr(focusVec3);
-                    cands.add(new SectionCand(group, entry.getValue(), pose, d2));
+                    cands.add(new SectionCand(group, entry.getValue(), pose, box, d2));
                     triSig = triSig * 31L + group;
                     triSig = triSig * 31L + entry.getValue().revision().revision();
                     triSig = triSig * 31L + pose.hashCode();
@@ -291,17 +388,26 @@ final class WorldCasters {
             }
             if (triSig != cachedTriSignature) {
                 cands.sort(Comparator.comparingDouble(SectionCand::dist2));
-                var triangles = new ArrayList<ForwardLight.CasterTri>(Math.min(MAX_TRIANGLES, dynamicTris.size() + terrainExtraTris.size() + 256));
-                for (var dt : dynamicTris) {
-                    if (triangles.size() >= MAX_TRIANGLES) break;
-                    triangles.add(dt);
-                }
+                var triangles = new ArrayList<ForwardLight.CasterTri>(Math.min(MAX_TRIANGLES, terrainExtraTris.size() + 256));
+                var triRangesOut = new ArrayList<GpuShadowMap.GeometryRange>(terrainExtraTriRanges.size() + cands.size());
                 for (var et : terrainExtraTris) {
                     if (triangles.size() >= MAX_TRIANGLES) break;
                     triangles.add(et);
                 }
+                int extraVertLimit = triangles.size() * 3;
+                for (var r : terrainExtraTriRanges) {
+                    if (r.first() >= extraVertLimit) break;
+                    int cnt = Math.min(r.count(), extraVertLimit - r.first());
+                    if (cnt > 0) {
+                        triRangesOut.add(new GpuShadowMap.GeometryRange(
+                                r.first(), cnt, r.minX(), r.minY(), r.minZ(), r.maxX(), r.maxY(), r.maxZ()));
+                    }
+                }
                 for (var cand : cands) {
                     var tris = scene.triangles(cand.group);
+                    int groupFirstTri = triangles.size();
+                    double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+                    double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
                     for (var mesh : cand.section.submeshes()) {
                         if (mesh.translucent() || mesh.material().equals("translucent")
                                 || mesh.material().endsWith(":translucent") || mesh.material().startsWith("decal:")) {
@@ -311,31 +417,95 @@ final class WorldCasters {
                         for (int i = mesh.start(); i < mesh.end(); i++) {
                             if (triangles.size() >= MAX_TRIANGLES) break;
                             int mode = cutout ? ((((i - mesh.start()) & 1) == 0) ? 1 : 2) : 0;
-                            triangles.add(new ForwardLight.CasterTri(tris.get(i).transform(cand.pose), mode));
+                            Triangle wt = tris.get(i).transform(cand.pose);
+                            triangles.add(new ForwardLight.CasterTri(wt, mode));
+                            if (cand.box == null) {
+                                Vec lo = wt.low(), hi = wt.high();
+                                if (lo.x() < minX) minX = lo.x(); if (hi.x() > maxX) maxX = hi.x();
+                                if (lo.y() < minY) minY = lo.y(); if (hi.y() > maxY) maxY = hi.y();
+                                if (lo.z() < minZ) minZ = lo.z(); if (hi.z() > maxZ) maxZ = hi.z();
+                            }
                         }
                         if (triangles.size() >= MAX_TRIANGLES) break;
                     }
+                    int added = triangles.size() - groupFirstTri;
+                    if (added > 0) {
+                        if (cand.box != null) {
+                            triRangesOut.add(new GpuShadowMap.GeometryRange(
+                                    groupFirstTri * 3, added * 3,
+                                    (float) cand.box.minX, (float) cand.box.minY, (float) cand.box.minZ,
+                                    (float) cand.box.maxX, (float) cand.box.maxY, (float) cand.box.maxZ));
+                        } else {
+                            triRangesOut.add(new GpuShadowMap.GeometryRange(
+                                    groupFirstTri * 3, added * 3,
+                                    (float) minX, (float) minY, (float) minZ,
+                                    (float) maxX, (float) maxY, (float) maxZ));
+                        }
+                    }
                     if (triangles.size() >= MAX_TRIANGLES) break;
                 }
-                cachedTriTree = ForwardLight.buildTriTree(triangles);
+                cachedStaticTris = triangles.isEmpty() ? List.of() : List.copyOf(triangles);
+                cachedStaticTriRanges = triRangesOut.isEmpty() ? List.of() : List.copyOf(triRangesOut);
                 cachedTriSignature = triSig;
             }
-            triTree = cachedTriTree;
+        } else {
+            cachedStaticTris = List.of();
+            cachedStaticTriRanges = List.of();
         }
 
-        ForwardLight.BoxTree boxTree = terrainTree;
+        List<ForwardLight.Box> renderBoxes = cachedBoxes;
+        List<GpuShadowMap.GeometryRange> renderBoxRanges = cachedBoxRanges;
+        long boxSig = cachedBoxSignature;
         if (sable && scene != null) {
             var shipBoxes = new ArrayList<ForwardLight.Box>();
             Vec center = new Vec((winMinX + winMaxX) * 0.5, (winMinY + winMaxY) * 0.5, (winMinZ + winMaxZ) * 0.5);
-            double combinedRadius = 48.0;
-            if (ShipSpace.appendCasters(level, center, combinedRadius, scene.frame().partialTick(), shipBoxes,
-                    Math.max(0, boxLimit - terrainTree.boxCount())) && !shipBoxes.isEmpty()) {
-                var combined = new ArrayList<>(terrainTree.boxes());
+            if (ShipSpace.appendCasters(level, center, 128.0, scene.frame().partialTick(), shipBoxes,
+                    Math.max(0, boxLimit - cachedBoxes.size())) && !shipBoxes.isEmpty()) {
+                var combined = new ArrayList<ForwardLight.Box>(cachedBoxes.size() + shipBoxes.size());
+                combined.addAll(cachedBoxes);
                 combined.addAll(shipBoxes);
-                boxTree = ForwardLight.buildBoxTree(combined);
+                var combinedRanges = new ArrayList<GpuShadowMap.GeometryRange>(cachedBoxRanges.size() + 1);
+                combinedRanges.addAll(cachedBoxRanges);
+                double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+                double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+                for (var sb : shipBoxes) {
+                    if (sb.low().x() < minX) minX = sb.low().x(); if (sb.high().x() > maxX) maxX = sb.high().x();
+                    if (sb.low().y() < minY) minY = sb.low().y(); if (sb.high().y() > maxY) maxY = sb.high().y();
+                    if (sb.low().z() < minZ) minZ = sb.low().z(); if (sb.high().z() > maxZ) maxZ = sb.high().z();
+                }
+                combinedRanges.add(new GpuShadowMap.GeometryRange(
+                        cachedBoxes.size(), shipBoxes.size(),
+                        (float) minX, (float) minY, (float) minZ,
+                        (float) maxX, (float) maxY, (float) maxZ));
+                renderBoxes = combined;
+                renderBoxRanges = combinedRanges;
+                boxSig = boxSig * 31L + shipBoxes.hashCode();
             }
         }
-        ForwardLight.publish(lamps, boxTree, triTree, rayBudget, sun, new Vec(winMinX, winMinY, winMinZ));
+
+        // 1. Render Pure-Geometry Sun Shadow Map + 512-Lamp Clustered Point-Light Cubemap Atlas (strictly <= MAP_FACES!)
+        shadowMap.render(focus, settings, sun, renderBoxes, renderBoxRanges, boxSig,
+                cachedStaticTris, cachedStaticTriRanges, cachedTriSignature, dynamicMeshes, lamps);
+
+        // 2. Publish GPU shadow textures & 3D spatial light grid to all 4 forward receivers (Sodium, StandardGeometry, Flywheel, Sable)
+        boolean pointValid = shadowMap.isPointValid();
+        ForwardLight.publishGpuLighting(
+                sun,
+                shadowMap.isSunValid() ? shadowMap.depthTexture() : 0,
+                shadowMap.compareSampler(),
+                shadowMap.rawSampler(),
+                shadowMap.sunMatrixArray(),
+                shadowMap.sunRange(),
+                shadowMap.renderedOrigin(),
+                pointValid ? shadowMap.pointAtlasTexture() : 0,
+                shadowMap.pointCompareSampler(),
+                pointValid ? shadowMap.lampDataTexture() : 0,
+                pointValid ? shadowMap.lightGridTexture() : 0,
+                shadowMap.gridOrigin(),
+                pointValid ? shadowMap.publishedPointLampCount() : 0,
+                lamps,
+                shadowMap.boxCount() * 12 + shadowMap.staticTriCount()
+        );
     }
 
     /** Scans a single 16x16x16 chunk section (~0.2ms): extracts all emitters, greedy-merged opaque boxes, and partial boxes. */
@@ -345,6 +515,7 @@ final class WorldCasters {
         boolean[] occ = new boolean[4096];
         var partial = new ArrayList<ForwardLight.Box>();
         var emittersOut = new ArrayList<ForwardLight.Lamp>();
+        var stripEmitters = new ArrayList<StripEmitter>();
         var extraTris = new ArrayList<ForwardLight.CasterTri>();
         var cell = new BlockPos.MutableBlockPos();
         boolean anyFull = false;
@@ -360,16 +531,62 @@ final class WorldCasters {
                     int wx = x0 + lx;
                     int emission = state.getLightEmission(level, cell.set(wx, wy, wz));
                     if (emission > 0) {
-                        emittersOut.add(makeEmitter(state, cell, emission));
-                        // Light-emitting blocks (glowstone, sea lantern, lantern, ceiling lamp, torch)
-                        // never trap their own light inside their own voxel box!
-                        continue;
+                        double ceilingY = ClientRenderState.ceilingEmitterOffsetY(state);
+                        boolean isCeilingRoof = !Double.isNaN(ceilingY);
+                        Block b = state.getBlock();
+                        if (b instanceof TorchBlock || b instanceof LanternBlock) {
+                            emittersOut.add(makeEmitter(state, cell, emission, isCeilingRoof, ceilingY));
+                        } else {
+                            stripEmitters.add(new StripEmitter(state, lx, ly, lz, wx, wy, wz, emission, isCeilingRoof, ceilingY));
+                        }
+                        if (!isCeilingRoof) continue;
                     }
                     if (collectCaster(level, state, cell, wx, wy, wz, partial, extraTris)) {
                         occ[row + lx] = true;
                         anyFull = true;
                     }
                 }
+            }
+        }
+        if (!stripEmitters.isEmpty()) {
+            // Wall-safe 4x1x4 same-BlockState strip clustering: merges continuous same-side ceiling/wall strips
+            // while keeping opposing left/right ceiling shelves directly above their own side windows!
+            var clusters = new ArrayList<StripCluster>();
+            for (var e : stripEmitters) {
+                StripCluster target = null;
+                Block eb = e.state.getBlock();
+                for (var cl : clusters) {
+                    if (cl.ly != e.ly || !cl.state.equals(e.state) || cl.isCeilingRoof != e.isCeilingRoof) continue;
+                    if (Math.max(cl.maxLx, e.lx) - Math.min(cl.minLx, e.lx) >= STRIP_CLUSTER_SPAN) continue;
+                    if (Math.max(cl.maxLz, e.lz) - Math.min(cl.minLz, e.lz) >= STRIP_CLUSTER_SPAN) continue;
+                    if (isSectionLineBlocked(section, eb, e.ly, cl.repLx, cl.repLz, e.lx, e.lz)) continue;
+                    target = cl;
+                    break;
+                }
+                if (target != null) target.add(e);
+                else clusters.add(new StripCluster(e));
+            }
+            for (var cl : clusters) {
+                double inv = 1.0 / cl.count;
+                double cx = cl.sumX * inv, cy = cl.sumY * inv, cz = cl.sumZ * inv;
+                int clx = (int) Math.floor(cx) - x0;
+                int clz = (int) Math.floor(cz) - z0;
+                if (clx < 0 || clx >= 16 || clz < 0 || clz >= 16
+                        || isSectionCellSolidBlocker(section.getBlockState(clx, cl.ly, clz), cl.block)) {
+                    StripEmitter best = cl.members.getFirst();
+                    double bestD2 = Double.POSITIVE_INFINITY;
+                    for (var m : cl.members) {
+                        double dx = (m.wx + 0.5) - cx, dz = (m.wz + 0.5) - cz;
+                        double d2 = dx * dx + dz * dz;
+                        if (d2 < bestD2) { bestD2 = d2; best = m; }
+                    }
+                    cx = best.wx + 0.5;
+                    cy = best.wy + (best.isCeilingRoof ? best.ceilingY : 0.5);
+                    cz = best.wz + 0.5;
+                }
+                double boost = Math.min(1.28, 1.0 + 0.09 * (cl.count - 1));
+                emittersOut.add(makeClusteredEmitter(cl.state, cl.idPos,
+                        new Vec(cx, cy, cz), cl.maxEmission, cl.isCeilingRoof, boost));
             }
         }
 
@@ -380,17 +597,17 @@ final class WorldCasters {
                     for (int x = 0; x < 16; x++) {
                         if (!occ[(y * 16 + z) * 16 + x]) continue;
                         int wx = 1;
-                        while (x + wx < 16 && occ[(y * 16 + z) * 16 + x + wx]) wx++;
+                        while (x + wx < 16 && wx < 4 && occ[(y * 16 + z) * 16 + x + wx]) wx++;
                         int wz = 1;
                         outerZ:
-                        while (z + wz < 16) {
+                        while (z + wz < 16 && wz < 4) {
                             int r = (y * 16 + z + wz) * 16 + x;
                             for (int dx = 0; dx < wx; dx++) if (!occ[r + dx]) break outerZ;
                             wz++;
                         }
                         int wy = 1;
                         outerY:
-                        while (y + wy < 16) {
+                        while (y + wy < 16 && wy < 4) {
                             for (int dz = 0; dz < wz; dz++) {
                                 int r = ((y + wy) * 16 + z + dz) * 16 + x;
                                 for (int dx = 0; dx < wx; dx++) if (!occ[r + dx]) break outerY;
@@ -420,22 +637,46 @@ final class WorldCasters {
                 extraTris.isEmpty() ? List.of() : List.copyOf(extraTris));
     }
 
+    private static boolean isSectionCellSolidBlocker(BlockState st, Block emitterBlock) {
+        if (st == null || st.isAir() || st.getBlock() == emitterBlock) return false;
+        return st.canOcclude() || st.blocksMotion();
+    }
+
+    private static boolean isSectionLineBlocked(LevelChunkSection section, Block emitterBlock, int ly,
+                                                int x0, int z0, int x1, int z1) {
+        int steps = Math.max(Math.abs(x1 - x0), Math.abs(z1 - z0));
+        if (steps <= 1) return false;
+        for (int i = 1; i < steps; i++) {
+            int ix = (int) Math.round(x0 + (x1 - x0) * (i / (double) steps));
+            int iz = (int) Math.round(z0 + (z1 - z0) * (i / (double) steps));
+            if (isSectionCellSolidBlocker(section.getBlockState(ix, ly, iz), emitterBlock)) return true;
+        }
+        return false;
+    }
+
     private static ForwardLight.Sun daylight(ClientLevel level, float partial) {
         if (!level.dimensionType().hasSkyLight()) return ForwardLight.Sun.OFF;
         double tod = Math.floor(level.getTimeOfDay(partial) * 2400.0) / 2400.0;
         double angle = tod * (2 * Math.PI);
         double y = Math.cos(angle), sign = y >= 0 ? 1 : -1;
+        // Match Minecraft's actual visible sky sun/moon direction exactly (no sideways shadow drift vs sky sun!).
         Vec direction = new Vec(-sign * Math.sin(angle), Math.abs(y), 0);
-        double t = Math.clamp((direction.y() - .04) / .28, 0, 1);
+        double t = Math.clamp((direction.y() - .04) / .24, 0, 1);
         double rain = Math.floor(level.getRainLevel(partial) * 20.0) / 20.0;
         double thunder = Math.floor(level.getThunderLevel(partial) * 20.0) / 20.0;
         double strength = t * t * (3 - 2 * t) * (1 - .75 * rain) * (1 - .75 * thunder);
         if (strength == 0) return ForwardLight.Sun.OFF;
-        Vec color = sign > 0 ? new Vec(.55, .50, .43) : new Vec(.035, .05, .085);
+        // Rich warm golden sunlight (warming naturally toward sunset/sunrise) and cool silver-blue moonlight
+        double horizonWarm = 1.0 - Math.clamp((direction.y() - 0.12) / 0.45, 0.0, 1.0);
+        Vec dayColor = new Vec(
+                1.48 + 0.30 * horizonWarm,
+                1.34 - 0.25 * horizonWarm,
+                1.12 - 0.45 * horizonWarm);
+        Vec color = sign > 0 ? dayColor : new Vec(.14, .20, .34);
         return new ForwardLight.Sun(direction, color.times(strength));
     }
 
-    private static ForwardLight.Lamp makeEmitter(BlockState state, BlockPos pos, int emission) {
+    private static ForwardLight.Lamp makeEmitter(BlockState state, BlockPos pos, int emission, boolean isCeilingRoof, double ceilingY) {
         double x = pos.getX() + .5, y = pos.getY() + .5, z = pos.getZ() + .5;
         if (state.getBlock() instanceof TorchBlock) {
             if (state.hasProperty(WallTorchBlock.FACING)) {
@@ -446,21 +687,24 @@ final class WorldCasters {
             } else y = pos.getY() + .7;
         } else if (state.getBlock() instanceof LanternBlock) {
             y = pos.getY() + (state.getValue(LanternBlock.HANGING) ? .4375 : .3125);
-        } else if (state.getBlock().getDescriptionId().contains("ceilin")) {
-            y = pos.getY() + .35;
+        } else if (isCeilingRoof) {
+            y = pos.getY() + ceilingY;
         }
-        Vec p = new Vec(x, y, z);
+        return makeClusteredEmitter(state, pos.asLong(), new Vec(x, y, z), emission, isCeilingRoof, 1.0);
+    }
+
+    private static ForwardLight.Lamp makeClusteredEmitter(BlockState state, long lightId, Vec pos, int emission,
+                                                          boolean isCeilingRoof, double intensityBoost) {
         Vec color;
         if (state.is(Blocks.SOUL_TORCH) || state.is(Blocks.SOUL_WALL_TORCH) || state.is(Blocks.SOUL_LANTERN)
                 || state.is(Blocks.SOUL_CAMPFIRE) || state.is(Blocks.SOUL_FIRE)) color = new Vec(.22, .72, 1);
         else if (state.is(Blocks.SEA_LANTERN) || state.is(Blocks.END_ROD) || state.is(Blocks.BEACON)) color = new Vec(.78, .91, 1);
         else if (state.is(Blocks.REDSTONE_TORCH) || state.is(Blocks.REDSTONE_WALL_TORCH)) color = new Vec(1, .16, .07);
-        else if (state.getBlock().getDescriptionId().contains("ceilin") || state.getBlock().getDescriptionId().contains("lamp")
-                || state.getBlock().getDescriptionId().contains("light")) color = new Vec(1.0, 0.94, 0.84);
+        else if (isCeilingRoof) color = new Vec(1.0, 0.94, 0.84);
         else color = new Vec(1, .64, .30);
-        var source = new LightState(pos.asLong(), 0, 0, Vec.ZERO, color, 2.8 * emission / 15.0, emission,
+        var source = new LightState(lightId, 0, 0, Vec.ZERO, color, 2.8 * intensityBoost * emission / 15.0, emission,
                 true, LightState.LightKind.POINT, 0, 0);
-        return new ForwardLight.Lamp(p, source, ForwardLight.TARGET_ALL);
+        return new ForwardLight.Lamp(pos, source, ForwardLight.TARGET_ALL | (isCeilingRoof ? ForwardLight.TARGET_CEILING_DOWN : 0));
     }
 
     /** Append partial shapes and flag full cubes for the 16x16x16 greedy merge, accurately transmitting light through
@@ -494,14 +738,14 @@ final class WorldCasters {
             if (shape.isEmpty()) shape = state.getShape(level, cell);
         } else {
             if (state.getBlock() instanceof IronBarsBlock) {
-                appendShape(state.getShape(level, cell), x, y, z, partial);
+                appendShape(state, state.getShape(level, cell), x, y, z, partial);
                 return false;
             }
-            if (state.getVisualShape(level, cell, CollisionContext.empty()).isEmpty()) return false;
+            if (!state.blocksMotion() && state.getVisualShape(level, cell, CollisionContext.empty()).isEmpty()) return false;
             shape = state.getShape(level, cell);
         }
         if (Block.isShapeFullBlock(shape)) return true;
-        appendShape(shape, x, y, z, partial);
+        appendShape(state, shape, x, y, z, partial);
         return false;
     }
 
@@ -531,12 +775,19 @@ final class WorldCasters {
         }
     }
 
-    private static void appendShape(VoxelShape shape, int wx, int wy, int wz, List<ForwardLight.Box> out) {
+    private static boolean isFlatGroundCover(Block block) {
+        return block instanceof CarpetBlock || block instanceof BaseRailBlock || block instanceof SnowLayerBlock
+                || block instanceof BasePressurePlateBlock || block instanceof RedStoneWireBlock
+                || block instanceof DiodeBlock;
+    }
+
+    private static void appendShape(BlockState state, VoxelShape shape, int wx, int wy, int wz, List<ForwardLight.Box> out) {
         if (shape.isEmpty()) return;
+        boolean skipThinFloor = isFlatGroundCover(state.getBlock());
         for (AABB aabb : shape.toAabbs()) {
-            // Skip paper-thin flat floor decorations (rails, carpets, snow layers <= 2px) that bloat BVH without real shadows
+            // Skip paper-thin flat ground decorations (rails, carpets, snow layers <= 2px) while preserving thin carriage roof plates!
             if (aabb.getXsize() <= 1e-6 || aabb.getYsize() <= 1e-6 || aabb.getZsize() <= 1e-6) continue;
-            if (aabb.minY <= 1e-4 && aabb.maxY <= 0.13) continue;
+            if (skipThinFloor && aabb.minY <= 1e-4 && aabb.maxY <= 0.13) continue;
             out.add(new ForwardLight.Box(
                     new Vec(wx + aabb.minX, wy + aabb.minY, wz + aabb.minZ),
                     new Vec(wx + aabb.maxX, wy + aabb.maxY, wz + aabb.maxZ)));

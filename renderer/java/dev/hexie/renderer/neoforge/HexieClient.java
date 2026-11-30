@@ -79,7 +79,8 @@ public final class HexieClient {
         boolean full=sodium && GL.getCapabilities().OpenGL45 && !Minecraft.ON_OSX;
         var tier=engine().route().begin(++frame,()->iris && IrisFrames.sample(),full);
         reason=switch(tier) {
-            case BASIC -> sodium?"OpenGL 4.5 unavailable":"vanilla terrain";
+            case BASIC -> Minecraft.ON_OSX ? "macOS OpenGL 4.1 basic tier"
+                    : (sodium ? "OpenGL 4.5 unavailable" : "vanilla terrain");
             case IRIS -> "shader pack owns direct light";
             case FULL -> "multi-light full tier";
         };
@@ -126,7 +127,9 @@ public final class HexieClient {
         })));
         var preset=Commands.literal("preset");
         for (var p:RenderSettings.Preset.values()) preset.then(Commands.literal(p.name().toLowerCase(java.util.Locale.ROOT)).executes(c->{
-            engine().settings(RenderSettings.of(p)); save();
+            engine().settings(RenderSettings.of(p));
+            if (p == RenderSettings.Preset.OFF) ForwardLight.clear();
+            save();
             return reply(c.getSource(),"preset="+p);
         }));
         root.then(preset);

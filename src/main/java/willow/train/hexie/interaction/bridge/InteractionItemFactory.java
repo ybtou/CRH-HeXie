@@ -8,6 +8,7 @@ import willow.train.hexie.bridge.interaction.ItemFactoryBridge;
 import willow.train.hexie.bridge.world.CarriageBlockBridge;
 import willow.train.hexie.interaction.item.editable_panels.Brush;
 import willow.train.hexie.interaction.item.editable_panels.CRHLogoItem;
+import willow.train.hexie.interaction.item.editable_panels.CarriageBoardItem;
 import willow.train.hexie.interaction.item.editable_panels.ColoredBrush;
 import willow.train.hexie.interaction.item.editable_panels.GreenBrush;
 import willow.train.hexie.interaction.item.editable_panels.LacqueredBoardItem;
@@ -144,13 +145,23 @@ final class InteractionItemFactory implements ItemFactoryBridge {
     }
 
     @Override
-    public Item createCustomStickerItem(Item.Properties pProperties) {
-        return new willow.train.hexie.interaction.item.editable_panels.CustomStickerItem(pProperties);
+    public Item createCustomStickerItem(Item.Properties pProperties, willow.train.hexie.core.sticker.StickerMode mode) {
+        return new willow.train.hexie.interaction.item.editable_panels.CustomStickerItem(pProperties, mode);
     }
 
     @Override
     public Item createCRHLogoItem(Item.Properties properties) {
         return new CRHLogoItem(properties);
+    }
+
+    @Override
+    public BlockItem createFreePlaceItem(Block block, Item.Properties properties, willow.train.hexie.core.freeplace.FreePlaceModel model) {
+        return new willow.train.hexie.interaction.item.tools.FreePlaceItem(block, properties, model);
+    }
+
+    @Override
+    public Item createCarriageBoardItem(Item.Properties properties) {
+        return new CarriageBoardItem(properties);
     }
 
 }
