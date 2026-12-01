@@ -1,5 +1,6 @@
 package dev.hexie.renderer.iris.mixin;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import dev.hexie.renderer.iris.IrisFrames;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
@@ -19,7 +20,10 @@ abstract class ShadowPassMixin {
     @Unique private static final String HEXIE_COPY="Lnet/irisshaders/iris/shadows/ShadowRenderer;copyPreTranslucentDepth(Lnet/irisshaders/iris/mixin/LevelRendererAccessor;)V";
     @Inject(method=HEXIE_RENDER,at=@At(value="INVOKE",target=HEXIE_COPY))
     private void hexie$opaque(LevelRendererAccessor level,Camera camera,CallbackInfo ci,@Share("hexieView") LocalRef<Object> view) {
-        if (ClientRenderState.engine().route().tier()!=RenderSettings.Tier.IRIS) return;
+        if (ClientRenderState.demo==null || ClientRenderState.engine().route().tier()!=RenderSettings.Tier.IRIS) return;
+        var snap=ClientRenderState.engine().snapshot();
+        if (snap==null || snap.sections().isEmpty()) return;
+        if (ShadowRenderer.RESOLUTION>0) RenderSystem.viewport(0,0,ShadowRenderer.RESOLUTION,ShadowRenderer.RESOLUTION);
         view.set(new Object());
         IrisFrames.expectShadow.accept(view.get(),shouldRenderTranslucent);
         IrisFrames.geometry.draw(view.get(),SHADOW_SOLID,camera,ShadowRenderer.MODELVIEW);
@@ -27,7 +31,9 @@ abstract class ShadowPassMixin {
     }
     @Inject(method=HEXIE_RENDER,at=@At(value="INVOKE",target=HEXIE_COPY,shift=At.Shift.AFTER))
     private void hexie$transparent(LevelRendererAccessor level,Camera camera,CallbackInfo ci,@Share("hexieView") LocalRef<Object> view) {
-        if (shouldRenderTranslucent && view.get()!=null)
+        if (shouldRenderTranslucent && view.get()!=null) {
+            if (ShadowRenderer.RESOLUTION>0) RenderSystem.viewport(0,0,ShadowRenderer.RESOLUTION,ShadowRenderer.RESOLUTION);
             IrisFrames.geometry.draw(view.get(),SHADOW_TRANSLUCENT,camera,ShadowRenderer.MODELVIEW);
+        }
     }
 }
