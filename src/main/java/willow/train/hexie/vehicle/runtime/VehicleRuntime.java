@@ -37,6 +37,7 @@ public final class VehicleRuntime implements VehicleRuntimeView {
     private final VehicleRouteTransfers transfers = new VehicleRouteTransfers(this);
     private final VehicleRuntimeCheckpoints checkpoints = new VehicleRuntimeCheckpoints(this);
     private final VehicleRuntimeCouplings couplings = new VehicleRuntimeCouplings(this);
+    private final VehicleRuntimeConsistOps consistOps = new VehicleRuntimeConsistOps(this);
     final VehicleRuntimeDynamics dynamics = new VehicleRuntimeDynamics(this);
     static final double EPSILON = 1e-8;
     static final double PLACEMENT_TOLERANCE = 1e-5;
@@ -427,7 +428,7 @@ public final class VehicleRuntime implements VehicleRuntimeView {
         bogeys.set(index, new BogeyDefinition(previous.id(), previous.modelId(), -point.z(),
                 previous.geometry(), previous.parameters(), new BogeyMount(point, mount.trackPivot(), mount.type(), mount.lateralLimit())));
         var updated = new CarriageDefinition(old.id(), bogeys, old.couplings(), old.rearExtent(), old.frontExtent(), old.floorOffset());
-        var proposed = new LinkedHashMap<>(motionDistances);
+        var proposed = distances(placement);
         proposed.compute(previous.id(), (id, distance) -> distance - shift.z());
         car.definition = updated;
         try {
@@ -519,6 +520,12 @@ public final class VehicleRuntime implements VehicleRuntimeView {
         return transfers.subsetPreservingPlacement(carriageIds);
     }
 
+    /** Atomically reorder and/or flip carriages in one stopped connected consist. */
+    @Override
+    public VehicleRuntime rearrangeConsist(List<UUID> orderedHighToLow, Set<UUID> flippedCarriages) {
+        return consistOps.rearrangeConsist(orderedHighToLow, flippedCarriages);
+    }
+
     /** Select saved complete consists without resolving or resampling their previous route. */
     public static Checkpoint subsetCheckpoint(Checkpoint source, Set<UUID> carriageIds) {
         return VehicleRuntimeCheckpoints.subsetCheckpoint(source, carriageIds);
@@ -595,15 +602,12 @@ public final class VehicleRuntime implements VehicleRuntimeView {
     }
 
     void commit(Solution solved) {
-        Solution previous = placement;
         // The solver reports unavailable connections; only this independent topology owner removes them.
         if (!solved.brokenConnections().isEmpty()) {
             if (connections.removeAll(solved.brokenConnections())) consistRevision++;
             placement = new Solution(solved.bodyPoses(), solved.bogeyPositions(), solved.endpointPoses());
         } else placement = solved;
-        solved.bogeyPositions().forEach((id, position) -> {
-            if (position != previous.bogeyPositions().get(id)) motionDistances.put(id, position.distance());
-        });
+        solved.bogeyPositions().forEach((id, position) -> motionDistances.put(id, position.distance()));
         for (Car car : cars.values()) {
             var reference = car.definition.bogeys().getFirst();
             // A diagnostic reference coordinate, not the world position of the carriage origin.

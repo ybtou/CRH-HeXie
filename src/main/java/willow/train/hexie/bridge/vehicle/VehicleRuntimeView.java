@@ -23,6 +23,7 @@ public interface VehicleRuntimeView {
     boolean updateCouplerVisual(UUID id, CouplingBridge.CouplingEndpointVisualView visual);
     double bogeySpeed(UUID id);
     double motionDistance(UUID bogey);
+    double failedTravel(UUID carriage);
     Optional<String> constraintFailure();
     void dynamicsMultipliers(double acceleration, double braking);
     void poweredCarriages(Set<UUID> carriages, double multiplier);
@@ -56,5 +57,6 @@ public interface VehicleRuntimeView {
     VehicleRuntimeView rebase(TrackPathView target, Map<UUID, Double> carriageDistances, boolean stop);
     VehicleRuntimeView subset(Set<UUID> carriageIds);
     VehicleRuntimeView subsetPreservingPlacement(Set<UUID> carriageIds);
+    VehicleRuntimeView rearrangeConsist(List<UUID> orderedHighToLow, Set<UUID> flippedCarriages);
     void tick(double seconds, Set<UUID> heldCarriages, Set<UUID> pausedCarriages);
 }

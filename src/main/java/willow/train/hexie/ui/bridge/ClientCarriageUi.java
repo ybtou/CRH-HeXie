@@ -8,6 +8,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
@@ -17,12 +18,13 @@ import willow.train.hexie.bridge.ui.client.ClientCarriageUiBridge;
 import willow.train.hexie.ui.events.camera.CarriageCamera;
 import willow.train.hexie.ui.events.input.DrivingConsoleClient;
 import willow.train.hexie.ui.events.inventory.HXInventoryEvents;
+import willow.train.hexie.ui.events.inventory.ItemBackgroundRenderer;
 import willow.train.hexie.ui.events.sync.CarriageStandingClient;
 import willow.train.hexie.ui.flow.CarriageFlowClient;
 import willow.train.hexie.ui.hud.HudFonts;
 import willow.train.hexie.ui.menu.MenuInit;
 import willow.train.hexie.ui.screens.base.TextInputScreen;
-import willow.train.hexie.ui.screens.board.CarriageBoardScreen;
+import willow.train.hexie.ui.screens.itrains.iTrainsScreen;
 import willow.train.hexie.ui.screens.carriage.CarriageMarkingScreen;
 import willow.train.hexie.ui.screens.carriage.CarriageNumberScreen;
 import willow.train.hexie.ui.screens.carriage.HeadNumberScreen;
@@ -178,6 +180,11 @@ final class ClientCarriageUi implements ClientCarriageUiBridge {
     public HudFontsOperations hudFonts() { return hudFonts; }
 
     @Override
+    public void renderItemBackground(GuiGraphics gui, ItemStack stack, int x, int y) {
+        ItemBackgroundRenderer.render(gui, stack, x, y);
+    }
+
+    @Override
     public void registerInventoryEvents(IEventBus gameBus) {
         gameBus.register(new HXInventoryEvents());
     }
@@ -210,6 +217,6 @@ final class ClientCarriageUi implements ClientCarriageUiBridge {
         event.register(MenuInit.TRAIN_SPEED_SIGN_EDIT_MENU.get(), TrainSpeedSignEditScreen::new);
         event.register(MenuInit.TICKET_VENDOR_MENU.get(), TicketVendorScreen::new);
         event.register(MenuInit.STANDARD_TRACK_PAVING_MENU.get(), StandardTrackPavingScreen::new);
-        event.register(MenuInit.CARRIAGE_BOARD_MENU.get(), CarriageBoardScreen::new);
+        event.register(MenuInit.ITRAINS_MENU.get(), iTrainsScreen::new);
     }
 }
