@@ -206,6 +206,27 @@ public class BlockEntitiesInit {
                     willow.train.hexie.world.blockentity.paint.FreePaintPanelBlockEntity::new,
                     BlockInit.FREE_PAINT_PANEL.get()).build(null));
 
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<willow.train.hexie.world.blockentity.paint.FreePaintRoofBlockEntity>>
+            FREE_PAINT_ROOF = BLOCK_ENTITIES.register(
+            "free_paint_roof",
+            () -> BlockEntityType.Builder.of(
+                    willow.train.hexie.world.blockentity.paint.FreePaintRoofBlockEntity::new,
+                    BlockInit.FREE_PAINT_ROOF.get()).build(null));
+
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<willow.train.hexie.world.blockentity.modelworkbench.ModelWorkbenchBlockEntity>>
+            MODEL_WORKBENCH = BLOCK_ENTITIES.register(
+            "model_workbench",
+            () -> BlockEntityType.Builder.of(
+                    willow.train.hexie.world.blockentity.modelworkbench.ModelWorkbenchBlockEntity::new,
+                    BlockInit.MODEL_WORKBENCH.get()).build(null));
+
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<willow.train.hexie.world.blockentity.modelworkbench.ModelWorkbenchColliderBlockEntity>>
+            MODEL_WORKBENCH_COLLIDER = BLOCK_ENTITIES.register(
+            "model_workbench_collider",
+            () -> BlockEntityType.Builder.of(
+                    willow.train.hexie.world.blockentity.modelworkbench.ModelWorkbenchColliderBlockEntity::new,
+                    BlockInit.MODEL_WORKBENCH_COLLIDER.get()).build(null));
+
     /**
      * These block entity types resolve their blocks by filtering {@link BuiltInRegistries.BLOCK} while the
      * type itself is being registered. Blocks contributed by a later pack are not in the registry yet, so
