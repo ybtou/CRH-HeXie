@@ -206,4 +206,63 @@ public class BlockEntitiesInit {
                     willow.train.hexie.world.blockentity.paint.FreePaintPanelBlockEntity::new,
                     BlockInit.FREE_PAINT_PANEL.get()).build(null));
 
+    /**
+     * These block entity types resolve their blocks by filtering {@link BuiltInRegistries.BLOCK} while the
+     * type itself is being registered. Blocks contributed by a later pack are not in the registry yet, so
+     * the snapshot misses them: {@code BlockEntityType.isValid} then rejects the block, and any code that
+     * rebuilds a block entity from a saved state (Sable sub-level plots) silently drops it. Register order
+     * is not something we control, so the missing blocks are appended once all registries are frozen.
+     */
+    public static void repairSnapshotValidBlocks() {
+        repair(CUSTOM_RENDERED_DOOR_ENTITY, block -> block instanceof CustomRenderedDoorBlock, "door");
+        repair(PASSENGER_PANEL, block -> PassengerDisplayPanel.supports(block) && !(block instanceof CRH2PanelBlock), "panel");
+        repair(OBJ_RENDERABLE_END_FACE_BLOCK_ENTITY, block -> block instanceof OBJRenderableEndFaceBlock, "end_face");
+    }
+
+    private static void repair(DeferredHolder<BlockEntityType<?>, ?> holder,
+                               java.util.function.Predicate<Block> matches, String tag) {
+        BlockEntityType<?> type = holder.get();
+        java.util.List<Block> missing = new java.util.ArrayList<>();
+        for (Block block : BuiltInRegistries.BLOCK) {
+            if (!matches.test(block)) continue;
+            if (type.getValidBlocks().contains(block)) continue;
+            missing.add(block);
+        }
+        if (missing.isEmpty()) {
+            HexieConstants.LOGGER.info("[hexie] validblock {} already complete ({} blocks)", tag, type.getValidBlocks().size());
+            return;
+        }
+        try {
+            java.lang.reflect.Field field = BlockEntityType.class.getDeclaredField("validBlocks");
+            field.setAccessible(true);
+            Object raw = field.get(type);
+            boolean patched = false;
+            if (raw instanceof java.util.Set<?>) {
+                @SuppressWarnings("unchecked")
+                java.util.Set<Block> live = (java.util.Set<Block>) raw;
+                try {
+                    live.addAll(missing);
+                    patched = true;
+                } catch (UnsupportedOperationException immutable) {
+                    patched = false;
+                }
+            }
+            if (!patched) {
+                java.util.Set<Block> replacement = new java.util.HashSet<>(missing);
+                if (raw instanceof java.util.Set<?>) {
+                    @SuppressWarnings("unchecked")
+                    java.util.Set<Block> current = (java.util.Set<Block>) raw;
+                    replacement.addAll(current);
+                }
+                field.set(type, replacement);
+            }
+            HexieConstants.LOGGER.info("[hexie] validblock {} repaired added={} total={} {}",
+                    tag, missing.size(), type.getValidBlocks().size(), missing.stream()
+                            .map(block -> BuiltInRegistries.BLOCK.getKey(block).toString())
+                            .collect(java.util.stream.Collectors.joining(",")));
+        } catch (Throwable failure) {
+            HexieConstants.LOGGER.error("[hexie] validblock {} repair failed", tag, failure);
+        }
+    }
+
 }

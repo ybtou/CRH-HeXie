@@ -165,6 +165,7 @@ public class Main {
     }
 
     protected void setup(final FMLCommonSetupEvent event) {
+        event.enqueueWork(BlockEntitiesInit::repairSnapshotValidBlocks);
         if (CreateBootstrap.isCreateLoaded()) {
             CreateSetup.registerCommonSetup(event);
         }

@@ -124,6 +124,10 @@ public final class HexieRendererBridge {
         return HexieRendererAdapter.isSnapshotBogeyManaged(entity, bogeyIndex);
     }
 
+    public static int trackedDoorCount() {
+        return HexieRendererAdapter.trackedDoorCount();
+    }
+
     public static void onSignResourcesReloaded() {
         HexieRendererAdapter.onSignResourcesReloaded();
     }

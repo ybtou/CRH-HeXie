@@ -425,6 +425,10 @@ final class HexieRendererAdapter {
         FreePaintGroups.evictBakedHash(hash);
     }
 
+    static int trackedDoorCount() {
+        return DoorGroups.trackedWorldCount();
+    }
+
     static boolean handleDoorRender(willow.train.hexie.bridge.world.BlockEntityViews.CustomRenderedDoorEntityView view) {
         return DoorGroups.handleRender(view);
     }

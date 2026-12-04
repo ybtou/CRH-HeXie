@@ -77,10 +77,28 @@ final class DoorGroups {
     private static long lastWorldCheckTick = Long.MIN_VALUE;
     private static int worldValidatePhase;
 
+    /**
+     * Sable promotes the plain blocks of a physics structure into the client level at far plot
+     * coordinates (tens of millions of blocks from the origin). The HeXieRenderer arena carries group
+     * poses through float precision, where such a coordinate already has a multi-block ulp, so a door
+     * out there collapses to an invisible sliver. Those doors have to stay on the vanilla block-entity
+     * path: their render pose is camera relative, so it stays exact no matter how far out they sit.
+     * Everything inside this box still uses the GPU arena; a real world door is never this far out.
+     */
+    private static final int RENDERER_COORDINATE_LIMIT = 1 << 22;
+
+    private static boolean rendererCanPlace(BlockPos pos) {
+        return Math.abs(pos.getX()) <= RENDERER_COORDINATE_LIMIT && Math.abs(pos.getZ()) <= RENDERER_COORDINATE_LIMIT;
+    }
+
     private DoorGroups() {}
 
     static boolean isActive() {
         return ClientRenderState.demo != null;
+    }
+
+    static int trackedWorldCount() {
+        return TRACKED_WORLD.size();
     }
 
     static CompiledMesh compileDoorPart(PartialModel model, RenderType layer) {
@@ -204,6 +222,7 @@ final class DoorGroups {
         }
 
         BlockPos pos = be.getBlockPos().immutable();
+        if (!rendererCanPlace(pos)) return false;
         WorldDoorEntry entry = TRACKED_WORLD.computeIfAbsent(pos, WorldDoorEntry::new);
         if (entry.groupIds.isEmpty()) return false;
         var snap = engine.snapshot();
@@ -232,6 +251,11 @@ final class DoorGroups {
             var e = it.next();
             BlockPos pos = e.getKey();
             WorldDoorEntry entry = e.getValue();
+            if (!rendererCanPlace(pos)) {
+                evictWorldEntry(engine, entry);
+                it.remove();
+                continue;
+            }
             CustomRenderedDoorEntityView door = entry.cachedDoor;
             boolean inSlice = validateSlice && ((idx & 15) == worldValidatePhase);
             idx++;
