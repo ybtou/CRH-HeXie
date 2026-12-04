@@ -64,6 +64,15 @@ public final class HexieRendererBridge {
         return HexieRendererAdapter.handleFreePlaceRender(view);
     }
 
+    public static boolean handleFreePaintRender(
+            willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view) {
+        return HexieRendererAdapter.handleFreePaintRender(view);
+    }
+
+    public static void evictBakedPaintHash(String hash) {
+        HexieRendererAdapter.evictBakedPaintHash(hash);
+    }
+
     public static boolean handleDoorRender(
             willow.train.hexie.bridge.world.BlockEntityViews.CustomRenderedDoorEntityView view) {
         return HexieRendererAdapter.handleDoorRender(view);
@@ -71,6 +80,48 @@ public final class HexieRendererBridge {
 
     public static boolean isDoorPipelineActive() {
         return HexieRendererAdapter.isDoorPipelineActive();
+    }
+
+    public static boolean handleWorldBogeyVisual(net.minecraft.core.Vec3i renderOrigin, com.mojang.blaze3d.vertex.PoseStack poseStack) {
+        return HexieRendererAdapter.handleWorldBogeyVisual(renderOrigin, poseStack);
+    }
+
+    public static boolean handleWorldBogeyRender(com.simibubi.create.content.trains.bogey.AbstractBogeyBlockEntity bogey) {
+        return HexieRendererAdapter.handleWorldBogeyRender(bogey);
+    }
+
+    public static boolean handleHeadBogeyRender(willow.train.hexie.bridge.world.BlockEntityViews.CRH2HeadEntityView head) {
+        return HexieRendererAdapter.handleHeadBogeyRender(head);
+    }
+
+    public static boolean isHeadBolsterManaged(willow.train.hexie.bridge.world.BlockEntityViews.CRH2HeadEntityView head) {
+        return HexieRendererAdapter.isHeadBolsterManaged(head);
+    }
+
+    public static boolean isContraptionDoorManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        return HexieRendererAdapter.isContraptionDoorManaged(be);
+    }
+
+    public static boolean isContraptionBoardManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        return HexieRendererAdapter.isContraptionBoardManaged(be);
+    }
+
+    public static boolean isIrisShadowPass() {
+        return HexieRendererAdapter.isIrisShadowPass();
+    }
+
+    public static boolean isContraptionFreePlaceManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        return HexieRendererAdapter.isContraptionFreePlaceManaged(be);
+    }
+
+    public static boolean isContraptionBogeyManaged(com.simibubi.create.content.trains.entity.CarriageContraptionEntity entity,
+                                                    com.simibubi.create.content.trains.entity.CarriageBogey bogey) {
+        return HexieRendererAdapter.isContraptionBogeyManaged(entity, bogey);
+    }
+
+    public static boolean isSnapshotBogeyManaged(com.simibubi.create.content.trains.entity.CarriageContraptionEntity entity,
+                                                 int bogeyIndex) {
+        return HexieRendererAdapter.isSnapshotBogeyManaged(entity, bogeyIndex);
     }
 
     public static void onSignResourcesReloaded() {

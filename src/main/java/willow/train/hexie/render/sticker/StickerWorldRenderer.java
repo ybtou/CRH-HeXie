@@ -55,11 +55,23 @@ public final class StickerWorldRenderer {
         });
     }
 
+    private static int lastStickerChunkX = Integer.MIN_VALUE;
+    private static int lastStickerChunkZ = Integer.MIN_VALUE;
+    private static long lastStickerScanTick = Long.MIN_VALUE;
+
     private static void onClientTick(ClientTickEvent.Post event) {
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) return;
         int pcx = mc.player.blockPosition().getX() >> 4;
         int pcz = mc.player.blockPosition().getZ() >> 4;
+        long gameTick = mc.level.getGameTime();
+        if (pcx == lastStickerChunkX && pcz == lastStickerChunkZ
+                && Math.abs(gameTick - lastStickerScanTick) < 4L) {
+            return;
+        }
+        lastStickerChunkX = pcx;
+        lastStickerChunkZ = pcz;
+        lastStickerScanTick = gameTick;
         int radius = Math.min(10, mc.options.renderDistance().get());
         for (int cx = pcx - radius; cx <= pcx + radius; cx++) {
             for (int cz = pcz - radius; cz <= pcz + radius; cz++) {
@@ -207,7 +219,13 @@ public final class StickerWorldRenderer {
         if (!d.hasImage()) return;
         ResourceLocation tex = resolveDecalTexture(d.imageHash());
         if (tex == null) return;
+        tesselateDecal(level, entry, pose, buffers.getBuffer(RenderType.entityTranslucent(tex)), preview);
+    }
 
+    static void tesselateDecal(net.minecraft.world.level.Level level, StickerEntry entry,
+                               PoseStack pose, VertexConsumer buf, boolean preview) {
+        DecalStickerParams d = entry.decal();
+        if (!d.hasImage()) return;
         Direction facing = entry.facing();
         Vec3 outN = StickerPlaneMath.outward(facing);
         Vec3 uAxis = StickerPlaneMath.axisU(facing);
@@ -218,7 +236,6 @@ public final class StickerWorldRenderer {
         double hw = d.width() * 0.5, hh = d.height() * 0.5;
         double bias = preview ? 0.007 : 0.003;
         int tint = preview ? 0xCCFFFFFF : 0xFFFFFFFF;
-        var buf = buffers.getBuffer(RenderType.entityTranslucent(tex));
         var mat = pose.last();
 
         for (var sq : collectFrontmostOutwardQuads(level, entry.anchorPos(), facing, entry.affectedPositions())) {
@@ -492,7 +509,7 @@ public final class StickerWorldRenderer {
         }
     }
 
-    private static ResourceLocation resolveDecalTexture(String hash) {
+    static ResourceLocation resolveDecalTexture(String hash) {
         ResourceLocation existing = DECAL_TEXTURES.get(hash);
         if (existing != null) return existing;
         var bytesOpt = HexieBridges.sticker().clientImage(hash);

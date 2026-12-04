@@ -52,7 +52,14 @@ public final class TerrainPrograms {
                 .replace(before, "\nvec3 hexieAlb=" + albedoExpr + "; vec3 hexieNrm=" + normalExpr + ";\n"
                         + "if (hexieEnabled != 0) {\n"
                         + "    vec3 hexieVanillaLight = clamp(color.rgb / max(hexieAlb, vec3(0.008)), vec3(0.0), vec3(1.5));\n"
-                        + "    color.rgb = hexieShadeSurface(hexiePos, hexieAlb, hexieNrm, hexieVanillaLight, hexieSky, 0.12);\n"
+                        + "    if (color.a < 0.96) {\n"
+                        + "        bool hexieIsWater = color.a > 0.35 && (max(hexieTint.g, hexieTint.b) - hexieTint.r) > 0.05;\n"
+                        + "        color = hexieIsWater\n"
+                        + "            ? hexieShadeWater(hexiePos, hexieAlb, color.a, hexieNrm, hexieVanillaLight, hexieSky, hexieTint)\n"
+                        + "            : hexieShadeGlass(hexiePos, hexieAlb, color.a, hexieNrm, hexieVanillaLight, hexieSky);\n"
+                        + "    } else {\n"
+                        + "        color.rgb = hexieShadeSurface(hexiePos, hexieAlb, hexieNrm, hexieVanillaLight, hexieSky, 0.12);\n"
+                        + "    }\n"
                         + "}\n" + before);
     }
 }

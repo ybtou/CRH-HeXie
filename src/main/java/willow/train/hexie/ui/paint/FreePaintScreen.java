@@ -1,0 +1,1758 @@
+package willow.train.hexie.ui.paint;
+
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Consumer;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.InteractionHand;
+import willow.train.hexie.bridge.HexieBridges;
+import willow.train.hexie.core.paint.CrhPanelBinaryCodec;
+import willow.train.hexie.core.paint.CrhPanelType;
+import willow.train.hexie.core.paint.FreePaintConfig;
+import willow.train.hexie.core.paint.PaintBackMode;
+import willow.train.hexie.core.paint.PaintFace;
+import willow.train.hexie.core.paint.PaintImageCodec;
+import willow.train.hexie.core.paint.PaintLimits;
+import willow.train.hexie.core.paint.PaintPresetEntry;
+import willow.train.hexie.core.paint.PaintResolution;
+import willow.train.hexie.core.paint.PaintSideMode;
+import willow.train.hexie.ui.screens.itrains.aqua.AquaColorPicker;
+import willow.train.hexie.ui.screens.itrains.aqua.AquaTheme;
+import willow.train.hexie.ui.screens.itrains.aqua.iTrainsGenieEffect;
+
+/**
+ * Mac OS X Aqua-styled 3D Free Paint (随心画 / 随心涂) Pixel Studio Screen:
+ * - Responsive auto-scaling to fit small game windows without clipping any controls.
+ * - Clean shadow-free Aqua Heiti typography ({@link AquaTheme#drawText} / {@link AquaTheme#drawTextCentered}).
+ * - Default interactive 3D viewport ({@link FreePaint3DViewport}): left-click/drag paints directly on all 6 faces
+ *   (FRONT, BACK, TOP, BOTTOM, LEFT, RIGHT); right-drag orbits 360°; scroll zooms up to 6x for thin side edges;
+ *   middle-drag or Shift+right-drag pans; quick-snap buttons & 1..6/R keys jump to any face.
+ * - Optional 1-click toggle to flat 2D editing of the currently selected face (including rectangular thickness sides).
+ * - Side faces support AUTO_EDGE (solid color), UNIFIED_SIDE (4 sides share 1 texture), and INDEPENDENT_SIDES
+ *   (each of the 4 sides painted independently). Painting any side in AUTO_EDGE auto-switches to INDEPENDENT_SIDES.
+ */
+public final class FreePaintScreen extends Screen {
+    private enum Tool {
+        BRUSH, ERASER, FILL, LINE, RECT, EYEDROPPER
+    }
+
+    private record UndoEntry(PaintFace face, PaintSideMode sideMode, int[] pixels) {}
+
+    // Logical window design dimensions (rendered at 1.0x when screen permits, or proportionally scaled down)
+    private static final int WIN_W = 508;
+    private static final int WIN_H = 304;
+    private static final int VIEW_X = 106;
+    private static final int VIEW_Y = 58;
+    private static final int VIEW_W = 204;
+    private static final int VIEW_H = 186;
+    private static final int MAX_UNDO = 48;
+
+    private static final int[] RAILWAY_SWATCHES = {
+            0x1E5631, // 25G 绿皮车绿
+            0xE6C229, // 25G 黄腰带
+            0xB82424, // 25G 红皮红
+            0x1D4E89, // 25K/25T 蓝
+            0xECEAE2, // 动车白
+            0xD6D2C4, // 25G 内壁米白
+            0xC83E2B, // 复兴号红腰带
+            0x2B303A, // 车窗深灰
+            0x6E7887, // 金属银灰
+            0x1A1D22, // 纯黑
+            0xFFFFFF, // 纯白
+            0x2C8C99  // CRH 青蓝
+    };
+
+    private final FreePaintConfig initialConfig;
+    private final String titleSuffix;
+    private final Consumer<FreePaintConfig> onApply;
+
+    private final iTrainsGenieEffect genieEffect = new iTrainsGenieEffect();
+    private final FreePaint3DViewport viewport3D = new FreePaint3DViewport();
+    private final FreePaintEntranceAnimator entranceAnimator = new FreePaintEntranceAnimator();
+    private final FreePaintEntranceAnimator.WorldAnchor worldAnchor;
+    private boolean entranceStarted = false;
+    private boolean genieOpenTriggered = false;
+
+    // Screen-space origin and scale factor for responsive fit
+    private int screenWinX, screenWinY;
+    private int scaledWinW = WIN_W, scaledWinH = WIN_H;
+    private float uiScale = 1.0f;
+
+    private PaintResolution resolution;
+    private PaintBackMode backMode;
+    private PaintSideMode sideMode;
+    private int thickness;
+    private int depthOffset;
+    private int edgeColorRgb;
+    private String presetId;
+
+    private final Map<PaintFace, int[]> facePixels = new EnumMap<>(PaintFace.class);
+    private final Set<PaintFace> customizedFaces = EnumSet.noneOf(PaintFace.class);
+    private PaintFace activeFace = PaintFace.FRONT;
+    private boolean view2DMode = false;
+
+    private Tool tool = Tool.BRUSH;
+    private int currentColorRgb = 0x1E5631;
+    private boolean showGrid = true;
+
+    private final Deque<UndoEntry> undoStack = new ArrayDeque<>();
+    private final Deque<UndoEntry> redoStack = new ArrayDeque<>();
+
+    private boolean paintingStroke = false;
+    private boolean orbiting3D = false;
+    private boolean panning3D = false;
+    private PaintFace strokeFace = null;
+    private int lastPaintX = -1, lastPaintY = -1;
+    private int shapeStartX = -1, shapeStartY = -1;
+    private int shapeHoverX = -1, shapeHoverY = -1;
+    private int[] shapeBaseSnapshot = null;
+    private FreePaint3DViewport.PickHit lastHoverHit = null;
+
+    private int presetScroll = 0;
+    private String statusMsg = "";
+    private long statusUntilMs = 0L;
+
+    private EditBox presetNameBox;
+    private AquaColorPicker colorPicker;
+    private CarriageTexturePickerPopup texturePicker;
+    private ImageImportCropOverlay cropOverlay;
+    private CrhPanelSharePopup sharePopup;
+
+    public FreePaintScreen(FreePaintConfig initialConfig, String titleSuffix, Consumer<FreePaintConfig> onApply) {
+        this(initialConfig, titleSuffix, FreePaintEntranceAnimator.WorldAnchor.NONE, onApply);
+    }
+
+    public FreePaintScreen(FreePaintConfig initialConfig, String titleSuffix,
+                           FreePaintEntranceAnimator.WorldAnchor worldAnchor,
+                           Consumer<FreePaintConfig> onApply) {
+        super(Component.translatable("gui.hexie.free_paint.title"));
+        this.initialConfig = initialConfig != null ? initialConfig : FreePaintConfig.DEFAULT;
+        this.titleSuffix = titleSuffix != null ? titleSuffix : "";
+        this.worldAnchor = worldAnchor != null ? worldAnchor : FreePaintEntranceAnimator.WorldAnchor.NONE;
+        this.onApply = onApply;
+
+        loadConfigIntoWorkspace(this.initialConfig, false);
+    }
+
+    private void loadConfigIntoWorkspace(FreePaintConfig cfg, boolean updateNameBox) {
+        this.resolution = cfg.resolution();
+        this.backMode = cfg.backMode();
+        this.sideMode = cfg.sideMode();
+        this.thickness = cfg.thickness();
+        this.depthOffset = cfg.depthOffset();
+        this.edgeColorRgb = cfg.edgeColorRgb();
+        this.presetId = cfg.presetId();
+        if (updateNameBox && presetNameBox != null) {
+            presetNameBox.setValue(cfg.presetName());
+        }
+
+        int sz = this.resolution.size();
+        customizedFaces.clear();
+
+        int[] front = loadPixelsOrDefault(cfg.frontHash(), sz, PaintFace.FRONT, cfg.edgeColorRgb());
+        facePixels.put(PaintFace.FRONT, front);
+        if (cfg.hasFrontTexture()) customizedFaces.add(PaintFace.FRONT);
+
+        if (cfg.hasBackTexture()) {
+            facePixels.put(PaintFace.BACK, loadPixelsOrDefault(cfg.backHash(), sz, PaintFace.BACK, cfg.edgeColorRgb()));
+            customizedFaces.add(PaintFace.BACK);
+        } else {
+            facePixels.put(PaintFace.BACK, PaintImageCodec.generateDefault25GBackPixels(sz));
+        }
+
+        int edgeArgb = 0xFF000000 | (cfg.edgeColorRgb() & 0xFFFFFF);
+        for (PaintFace side : new PaintFace[]{PaintFace.TOP, PaintFace.BOTTOM, PaintFace.LEFT, PaintFace.RIGHT}) {
+            String h = cfg.rawHash(side);
+            if (!h.isEmpty()) {
+                facePixels.put(side, loadPixelsOrDefault(h, sz, side, cfg.edgeColorRgb()));
+                customizedFaces.add(side);
+            } else {
+                int[] solid = new int[sz * sz];
+                Arrays.fill(solid, edgeArgb);
+                facePixels.put(side, solid);
+            }
+        }
+        undoStack.clear();
+        redoStack.clear();
+        viewport3D.markAllDirty();
+    }
+
+    private static int[] loadPixelsOrDefault(String hash, int targetSize, PaintFace face, int edgeRgb) {
+        var client = HexieBridges.Client.freePaintClient();
+        if (client != null && hash != null && !hash.isEmpty()) {
+            byte[] png = client.getOrRequestBlob(hash);
+            if (png != null) {
+                var decoded = PaintImageCodec.decodeAndValidate(png);
+                if (decoded != null) {
+                    if (decoded.width() == targetSize) {
+                        return decoded.argbPixels().clone();
+                    }
+                    return resampleArgb(decoded.argbPixels(), decoded.width(), targetSize);
+                }
+            }
+        }
+        if (face == PaintFace.FRONT) return PaintImageCodec.generateDefault25GFrontPixels(targetSize);
+        if (face == PaintFace.BACK) return PaintImageCodec.generateDefault25GBackPixels(targetSize);
+        int[] solid = new int[targetSize * targetSize];
+        Arrays.fill(solid, 0xFF000000 | (edgeRgb & 0xFFFFFF));
+        return solid;
+    }
+
+    private static int[] resampleArgb(int[] src, int oldSize, int newSize) {
+        int[] out = new int[newSize * newSize];
+        for (int y = 0; y < newSize; y++) {
+            int sy = Math.min(oldSize - 1, (y * oldSize) / newSize);
+            for (int x = 0; x < newSize; x++) {
+                int sx = Math.min(oldSize - 1, (x * oldSize) / newSize);
+                out[y * newSize + x] = src[sy * oldSize + sx];
+            }
+        }
+        return out;
+    }
+
+    private double toLocalX(double screenX) {
+        return (screenX - screenWinX) / uiScale;
+    }
+
+    private double toLocalY(double screenY) {
+        return (screenY - screenWinY) / uiScale;
+    }
+
+    @Override
+    protected void init() {
+        String presetName = presetNameBox != null ? presetNameBox.getValue() : initialConfig.presetName();
+        super.init();
+
+        float sx = (width - 8.0f) / (float) WIN_W;
+        float sy = (height - 8.0f) / (float) WIN_H;
+        uiScale = Math.max(0.45f, Math.min(1.0f, Math.min(sx, sy)));
+        scaledWinW = Math.round(WIN_W * uiScale);
+        scaledWinH = Math.round(WIN_H * uiScale);
+        screenWinX = Math.max(2, (width - scaledWinW) / 2);
+        screenWinY = Math.max(2, (height - scaledWinH) / 2);
+
+        // EditBox lives in logical window coordinates and is rendered inside the scaled pose stack.
+        presetNameBox = new EditBox(font, 318, 240, 114, 16,
+                Component.translatable("gui.hexie.free_paint.preset_name"));
+        presetNameBox.setMaxLength(PaintLimits.MAX_PRESET_NAME_LENGTH);
+        presetNameBox.setValue(presetName);
+        presetNameBox.setHint(Component.translatable("gui.hexie.free_paint.preset_name_hint"));
+        addWidget(presetNameBox);
+
+        if (!entranceStarted) {
+            entranceStarted = true;
+            if (!view2DMode && worldAnchor.valid()) {
+                // Start the 3D fly-in first; the Genie window pop-in begins right as the panel finishes arriving (~72%).
+                entranceAnimator.startRandom(worldAnchor);
+            } else {
+                genieOpenTriggered = true;
+                genieEffect.startOpen();
+                entranceAnimator.startRandom(worldAnchor);
+            }
+        } else if (genieEffect.isClosing()) {
+            finishClosingNow();
+        } else if (genieEffect.isOpening()) {
+            genieEffect.finishImmediately();
+        }
+    }
+
+    @Override
+    public void onClose() {
+        entranceAnimator.finishImmediately();
+        if (cropOverlay != null) {
+            cropOverlay.close();
+            cropOverlay = null;
+        }
+        if (sharePopup != null) {
+            sharePopup.close();
+            sharePopup = null;
+        }
+        if (genieEffect.isClosing()) {
+            finishClosingNow();
+            return;
+        }
+        colorPicker = null;
+        texturePicker = null;
+        paintingStroke = false;
+        orbiting3D = false;
+        panning3D = false;
+        shapeBaseSnapshot = null;
+        setDragging(false);
+        clearFocus();
+        if (!genieOpenTriggered) {
+            // Closed before the Genie window even appeared: exit immediately without empty close animation.
+            finishClosingNow();
+            return;
+        }
+        genieEffect.startClose();
+    }
+
+    private void finishClosingNow() {
+        genieEffect.finishImmediately();
+        super.onClose();
+    }
+
+    @Override
+    public void removed() {
+        genieEffect.close();
+        viewport3D.close();
+        if (cropOverlay != null) {
+            cropOverlay.close();
+            cropOverlay = null;
+        }
+        if (sharePopup != null) {
+            sharePopup.close();
+            sharePopup = null;
+        }
+        colorPicker = null;
+        texturePicker = null;
+        paintingStroke = false;
+        orbiting3D = false;
+        panning3D = false;
+        shapeBaseSnapshot = null;
+        super.removed();
+    }
+
+    /** Storage slot backing a given face (in UNIFIED_SIDE mode, all 4 sides map to TOP's buffer). */
+    private PaintFace storageFace(PaintFace face) {
+        if (face.isSide() && sideMode == PaintSideMode.UNIFIED_SIDE) {
+            return PaintFace.TOP;
+        }
+        return face;
+    }
+
+    /** Returns the pixels rendered for {@code face} taking backMode and sideMode into account. */
+    private int[] displayPixelsFor(PaintFace face) {
+        int sz = resolution.size();
+        if (face == PaintFace.BACK) {
+            if (backMode == PaintBackMode.MIRROR_FRONT) {
+                int[] front = facePixels.get(PaintFace.FRONT);
+                int[] mirrored = new int[sz * sz];
+                for (int y = 0; y < sz; y++) {
+                    for (int x = 0; x < sz; x++) {
+                        mirrored[y * sz + x] = front[y * sz + (sz - 1 - x)];
+                    }
+                }
+                return mirrored;
+            }
+            if (backMode == PaintBackMode.DEFAULT_25G_BACK) {
+                return PaintImageCodec.generateDefault25GBackPixels(sz);
+            }
+            return facePixels.get(PaintFace.BACK);
+        }
+        if (face.isSide()) {
+            if (sideMode == PaintSideMode.AUTO_EDGE) {
+                int sampled = PaintImageCodec.sampleEdgeColorRgb(sz, facePixels.get(PaintFace.FRONT));
+                int[] solid = new int[sz * sz];
+                Arrays.fill(solid, 0xFF000000 | sampled);
+                return solid;
+            }
+            return facePixels.get(storageFace(face));
+        }
+        return facePixels.get(PaintFace.FRONT);
+    }
+
+    private void markAffectedFacesDirty(PaintFace editedFace) {
+        if (editedFace == PaintFace.FRONT) {
+            viewport3D.markFaceDirty(PaintFace.FRONT);
+            if (backMode == PaintBackMode.MIRROR_FRONT) viewport3D.markFaceDirty(PaintFace.BACK);
+            if (sideMode == PaintSideMode.AUTO_EDGE) {
+                viewport3D.markFaceDirty(PaintFace.TOP);
+                viewport3D.markFaceDirty(PaintFace.BOTTOM);
+                viewport3D.markFaceDirty(PaintFace.LEFT);
+                viewport3D.markFaceDirty(PaintFace.RIGHT);
+            }
+        } else if (editedFace == PaintFace.BACK) {
+            viewport3D.markFaceDirty(PaintFace.BACK);
+        } else if (sideMode == PaintSideMode.UNIFIED_SIDE) {
+            viewport3D.markFaceDirty(PaintFace.TOP);
+            viewport3D.markFaceDirty(PaintFace.BOTTOM);
+            viewport3D.markFaceDirty(PaintFace.LEFT);
+            viewport3D.markFaceDirty(PaintFace.RIGHT);
+        } else {
+            viewport3D.markFaceDirty(editedFace);
+        }
+    }
+
+    /** Ensures a face is writable (auto-promotes AUTO_EDGE -> INDEPENDENT_SIDES when painting a side). */
+    private boolean prepareFaceForEdit(PaintFace face) {
+        if (face == PaintFace.BACK && backMode != PaintBackMode.INDEPENDENT) {
+            setStatus(tr("gui.hexie.free_paint.back_readonly"));
+            return false;
+        }
+        if (face.isSide() && sideMode == PaintSideMode.AUTO_EDGE) {
+            int sz = resolution.size();
+            int sampled = 0xFF000000 | PaintImageCodec.sampleEdgeColorRgb(sz, facePixels.get(PaintFace.FRONT));
+            for (PaintFace s : new PaintFace[]{PaintFace.TOP, PaintFace.BOTTOM, PaintFace.LEFT, PaintFace.RIGHT}) {
+                if (!customizedFaces.contains(s)) {
+                    int[] arr = new int[sz * sz];
+                    Arrays.fill(arr, sampled);
+                    facePixels.put(s, arr);
+                }
+            }
+            sideMode = PaintSideMode.INDEPENDENT_SIDES;
+            viewport3D.markAllDirty();
+            setStatus(tr("gui.hexie.free_paint.side_auto_enabled"));
+        }
+        activeFace = face;
+        return true;
+    }
+
+    private void pushUndoSnapshot(PaintFace face) {
+        PaintFace slot = storageFace(face);
+        if (undoStack.size() >= MAX_UNDO) undoStack.removeLast();
+        undoStack.push(new UndoEntry(slot, sideMode, facePixels.get(slot).clone()));
+        redoStack.clear();
+    }
+
+    private void undo() {
+        if (undoStack.isEmpty()) return;
+        UndoEntry entry = undoStack.pop();
+        redoStack.push(new UndoEntry(entry.face(), sideMode, facePixels.get(entry.face()).clone()));
+        facePixels.put(entry.face(), entry.pixels());
+        sideMode = entry.sideMode();
+        activeFace = entry.face();
+        viewport3D.markAllDirty();
+    }
+
+    private void redo() {
+        if (redoStack.isEmpty()) return;
+        UndoEntry entry = redoStack.pop();
+        undoStack.push(new UndoEntry(entry.face(), sideMode, facePixels.get(entry.face()).clone()));
+        facePixels.put(entry.face(), entry.pixels());
+        sideMode = entry.sideMode();
+        activeFace = entry.face();
+        viewport3D.markAllDirty();
+    }
+
+    private void setStatus(String msg) {
+        statusMsg = msg;
+        statusUntilMs = System.currentTimeMillis() + 3500L;
+    }
+
+    private void switchResolution(PaintResolution nextRes) {
+        if (nextRes == resolution) return;
+        int oldSize = resolution.size();
+        int newSize = nextRes.size();
+        for (PaintFace f : PaintFace.values()) {
+            facePixels.put(f, resampleArgb(facePixels.get(f), oldSize, newSize));
+        }
+        resolution = nextRes;
+        undoStack.clear();
+        redoStack.clear();
+        viewport3D.markAllDirty();
+    }
+
+    /** Copies the outer border strips of FRONT onto TOP, BOTTOM, LEFT, RIGHT for seamless livery wrap-around. */
+    private void wrapFrontEdgesToSides() {
+        int sz = resolution.size();
+        int[] front = facePixels.get(PaintFace.FRONT);
+        if (sideMode == PaintSideMode.AUTO_EDGE) {
+            sideMode = PaintSideMode.INDEPENDENT_SIDES;
+        }
+        pushUndoSnapshot(PaintFace.TOP);
+        if (sideMode == PaintSideMode.UNIFIED_SIDE) {
+            sideMode = PaintSideMode.INDEPENDENT_SIDES;
+        }
+        int[] top = new int[sz * sz];
+        int[] bot = new int[sz * sz];
+        int[] left = new int[sz * sz];
+        int[] right = new int[sz * sz];
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                top[y * sz + x] = front[x];
+                bot[y * sz + x] = front[(sz - 1) * sz + x];
+                left[y * sz + x] = front[y * sz];
+                right[y * sz + x] = front[y * sz + (sz - 1)];
+            }
+        }
+        facePixels.put(PaintFace.TOP, top);
+        facePixels.put(PaintFace.BOTTOM, bot);
+        facePixels.put(PaintFace.LEFT, left);
+        facePixels.put(PaintFace.RIGHT, right);
+        customizedFaces.add(PaintFace.TOP);
+        customizedFaces.add(PaintFace.BOTTOM);
+        customizedFaces.add(PaintFace.LEFT);
+        customizedFaces.add(PaintFace.RIGHT);
+        viewport3D.markAllDirty();
+        setStatus(tr("gui.hexie.free_paint.wrapped_sides"));
+    }
+
+    private void loadPresetIntoCanvas(PaintPresetEntry preset) {
+        if (preset == null) return;
+        loadConfigIntoWorkspace(preset.config().withPreset(preset.id(), preset.name()), true);
+        setStatus(Component.translatable("gui.hexie.free_paint.preset_loaded", preset.name()).getString());
+    }
+
+    private CrhPanelBinaryCodec.PanelData buildPanelDataFromWorkspace() {
+        int sz = resolution.size();
+        Map<PaintFace, int[]> map = new EnumMap<>(PaintFace.class);
+        map.put(PaintFace.FRONT, facePixels.get(PaintFace.FRONT).clone());
+        if (backMode == PaintBackMode.INDEPENDENT && customizedFaces.contains(PaintFace.BACK)) {
+            map.put(PaintFace.BACK, facePixels.get(PaintFace.BACK).clone());
+        }
+        if (sideMode == PaintSideMode.UNIFIED_SIDE) {
+            map.put(PaintFace.TOP, facePixels.get(PaintFace.TOP).clone());
+        } else if (sideMode == PaintSideMode.INDEPENDENT_SIDES) {
+            for (PaintFace side : new PaintFace[]{PaintFace.TOP, PaintFace.BOTTOM, PaintFace.LEFT, PaintFace.RIGHT}) {
+                if (customizedFaces.contains(side)) {
+                    map.put(side, facePixels.get(side).clone());
+                }
+            }
+        }
+        int sampledEdge = PaintImageCodec.sampleEdgeColorRgb(sz, facePixels.get(PaintFace.FRONT));
+        String pname = presetNameBox != null ? presetNameBox.getValue().trim() : "";
+        return new CrhPanelBinaryCodec.PanelData(
+                CrhPanelType.FLAT_PANEL,
+                resolution,
+                thickness,
+                depthOffset,
+                backMode,
+                sideMode,
+                sampledEdge,
+                map,
+                pname,
+                CrhPanelStorage.currentAuthorName(),
+                System.currentTimeMillis(),
+                "1.21.1"
+        );
+    }
+
+    private CrhPanelBinaryCodec.PanelData buildPanelDataFromPreset(PaintPresetEntry entry) {
+        FreePaintConfig cfg = entry.config();
+        int sz = cfg.resolution().size();
+        Map<PaintFace, int[]> map = new EnumMap<>(PaintFace.class);
+        map.put(PaintFace.FRONT, loadPixelsOrDefault(cfg.frontHash(), sz, PaintFace.FRONT, cfg.edgeColorRgb()));
+        if (cfg.backMode() == PaintBackMode.INDEPENDENT && cfg.hasBackTexture()) {
+            map.put(PaintFace.BACK, loadPixelsOrDefault(cfg.backHash(), sz, PaintFace.BACK, cfg.edgeColorRgb()));
+        }
+        if (cfg.sideMode() == PaintSideMode.UNIFIED_SIDE && !cfg.topHash().isEmpty()) {
+            map.put(PaintFace.TOP, loadPixelsOrDefault(cfg.topHash(), sz, PaintFace.TOP, cfg.edgeColorRgb()));
+        } else if (cfg.sideMode() == PaintSideMode.INDEPENDENT_SIDES) {
+            for (PaintFace side : new PaintFace[]{PaintFace.TOP, PaintFace.BOTTOM, PaintFace.LEFT, PaintFace.RIGHT}) {
+                String h = cfg.rawHash(side);
+                if (!h.isEmpty()) {
+                    map.put(side, loadPixelsOrDefault(h, sz, side, cfg.edgeColorRgb()));
+                }
+            }
+        }
+        return new CrhPanelBinaryCodec.PanelData(
+                CrhPanelType.FLAT_PANEL,
+                cfg.resolution(),
+                cfg.thickness(),
+                cfg.depthOffset(),
+                cfg.backMode(),
+                cfg.sideMode(),
+                cfg.edgeColorRgb(),
+                map,
+                entry.name(),
+                CrhPanelStorage.currentAuthorName(),
+                System.currentTimeMillis(),
+                "1.21.1"
+        );
+    }
+
+    private void exportPresetQuick(PaintPresetEntry entry) {
+        if (entry == null) return;
+        try {
+            CrhPanelBinaryCodec.PanelData data = buildPanelDataFromPreset(entry);
+            CrhPanelStorage.SaveOutcome out = CrhPanelStorage.saveToLibrary(data, entry.name());
+            setStatus(tr("gui.hexie.free_paint.share_exported_ok",
+                    out.file().getFileName().toString(),
+                    CrhPanelStorage.formatBytes(out.byteSize()),
+                    CrhPanelStorage.formatCodecSummary(out.chosenCodecs())));
+        } catch (Throwable ex) {
+            setStatus(tr("gui.hexie.free_paint.share_export_fail", ex.getMessage()));
+        }
+    }
+
+    private void applyImportedPanelData(CrhPanelBinaryCodec.PanelData data) {
+        if (data == null) return;
+        pushUndoSnapshot(PaintFace.FRONT);
+        this.resolution = data.resolution();
+        this.backMode = data.backMode();
+        this.sideMode = data.sideMode();
+        this.thickness = data.thickness();
+        this.depthOffset = data.depthOffset();
+        this.edgeColorRgb = data.edgeColorRgb();
+        this.presetId = "";
+        if (presetNameBox != null && !data.name().isEmpty()) {
+            presetNameBox.setValue(data.name());
+        }
+
+        int sz = this.resolution.size();
+        customizedFaces.clear();
+
+        int[] front = data.facePixels().get(PaintFace.FRONT);
+        if (front != null && front.length == sz * sz) {
+            facePixels.put(PaintFace.FRONT, front.clone());
+            customizedFaces.add(PaintFace.FRONT);
+        } else {
+            facePixels.put(PaintFace.FRONT, PaintImageCodec.generateDefault25GFrontPixels(sz));
+        }
+
+        int[] back = data.facePixels().get(PaintFace.BACK);
+        if (back != null && back.length == sz * sz) {
+            facePixels.put(PaintFace.BACK, back.clone());
+            customizedFaces.add(PaintFace.BACK);
+        } else {
+            facePixels.put(PaintFace.BACK, PaintImageCodec.generateDefault25GBackPixels(sz));
+        }
+
+        int edgeArgb = 0xFF000000 | (this.edgeColorRgb & 0xFFFFFF);
+        for (PaintFace side : new PaintFace[]{PaintFace.TOP, PaintFace.BOTTOM, PaintFace.LEFT, PaintFace.RIGHT}) {
+            int[] spx = data.facePixels().get(side);
+            if (spx != null && spx.length == sz * sz) {
+                facePixels.put(side, spx.clone());
+                customizedFaces.add(side);
+            } else {
+                int[] solid = new int[sz * sz];
+                Arrays.fill(solid, edgeArgb);
+                facePixels.put(side, solid);
+            }
+        }
+
+        undoStack.clear();
+        redoStack.clear();
+        viewport3D.markAllDirty();
+        String label = data.name().isEmpty() ? tr("gui.hexie.free_paint.default_preset_name") : data.name();
+        setStatus(tr("gui.hexie.free_paint.share_imported_ok", label));
+    }
+
+    private record EncodedBundle(FreePaintConfig config, Map<String, byte[]> newBlobsForServer) {}
+
+    private EncodedBundle buildEncodedConfig() {
+        try {
+            int sz = resolution.size();
+            var client = HexieBridges.Client.freePaintClient();
+            Map<String, byte[]> allEncoded = new LinkedHashMap<>();
+
+            String frontHash = encodeFaceBlob(sz, facePixels.get(PaintFace.FRONT), allEncoded, client);
+
+            String backHash = "";
+            if (backMode == PaintBackMode.INDEPENDENT && customizedFaces.contains(PaintFace.BACK)) {
+                backHash = encodeFaceBlob(sz, facePixels.get(PaintFace.BACK), allEncoded, client);
+            }
+
+            String topHash = "", bottomHash = "", leftHash = "", rightHash = "";
+            if (sideMode == PaintSideMode.UNIFIED_SIDE) {
+                topHash = encodeFaceBlob(sz, facePixels.get(PaintFace.TOP), allEncoded, client);
+            } else if (sideMode == PaintSideMode.INDEPENDENT_SIDES) {
+                if (customizedFaces.contains(PaintFace.TOP)) {
+                    topHash = encodeFaceBlob(sz, facePixels.get(PaintFace.TOP), allEncoded, client);
+                }
+                if (customizedFaces.contains(PaintFace.BOTTOM)) {
+                    bottomHash = encodeFaceBlob(sz, facePixels.get(PaintFace.BOTTOM), allEncoded, client);
+                }
+                if (customizedFaces.contains(PaintFace.LEFT)) {
+                    leftHash = encodeFaceBlob(sz, facePixels.get(PaintFace.LEFT), allEncoded, client);
+                }
+                if (customizedFaces.contains(PaintFace.RIGHT)) {
+                    rightHash = encodeFaceBlob(sz, facePixels.get(PaintFace.RIGHT), allEncoded, client);
+                }
+            }
+
+            int sampledEdge = PaintImageCodec.sampleEdgeColorRgb(sz, facePixels.get(PaintFace.FRONT));
+            String pname = presetNameBox != null ? presetNameBox.getValue().trim() : "";
+            FreePaintConfig cfg = new FreePaintConfig(
+                    frontHash, backHash, resolution, backMode, sideMode,
+                    topHash, bottomHash, leftHash, rightHash,
+                    thickness, depthOffset, sampledEdge, presetId, pname);
+
+            Map<String, byte[]> uploadBlobs = new LinkedHashMap<>();
+            for (var e : allEncoded.entrySet()) {
+                if (client == null || !client.serverKnowsHash(e.getKey())) {
+                    uploadBlobs.put(e.getKey(), e.getValue());
+                }
+            }
+            return new EncodedBundle(cfg, uploadBlobs);
+        } catch (Throwable t) {
+            setStatus("Encode failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static String encodeFaceBlob(int sz, int[] pixels, Map<String, byte[]> out,
+                                         willow.train.hexie.bridge.paint.FreePaintClientBridge client) throws Exception {
+        byte[] png = PaintImageCodec.encodeArgbToPng(sz, pixels);
+        String hash = PaintLimits.sha256Hex(png);
+        if (client != null) client.putLocalBlob(hash, png);
+        out.putIfAbsent(hash, png);
+        return hash;
+    }
+
+    private void commitApplyAndClose() {
+        EncodedBundle bundle = buildEncodedConfig();
+        if (bundle == null) return;
+        if (onApply != null) {
+            onApply.accept(bundle.config);
+        }
+        onClose();
+    }
+
+    private void commitSavePreset() {
+        EncodedBundle bundle = buildEncodedConfig();
+        if (bundle == null) return;
+        String name = presetNameBox != null ? presetNameBox.getValue().trim() : "";
+        if (name.isEmpty()) {
+            name = Component.translatable("gui.hexie.free_paint.default_preset_name").getString();
+            if (presetNameBox != null) presetNameBox.setValue(name);
+        }
+        String newId = (presetId == null || presetId.isEmpty()) ? UUID.randomUUID().toString() : presetId;
+        presetId = newId;
+        FreePaintConfig withPreset = bundle.config.withPreset(newId, name);
+        HexieBridges.sync().sendFreePaintPresetSave(newId, name, withPreset, bundle.newBlobsForServer);
+        var client = HexieBridges.Client.freePaintClient();
+        if (client != null) client.setActiveStampConfig(withPreset);
+        setStatus(Component.translatable("gui.hexie.free_paint.preset_saved", name).getString());
+    }
+
+    @Override
+    public void renderBackground(GuiGraphics gui, int mouseX, int mouseY, float partialTick) {
+        // Rendered inside render() to preserve Mac OS X Aqua Genie animation cleanly.
+    }
+
+    @Override
+    public void render(GuiGraphics gui, int mouseX, int mouseY, float partialTick) {
+        // Sample entrance progress ONCE for this entire frame so the viewport body and the flying overlay
+        // can NEVER disagree across the boundary millisecond (eliminates 1-frame empty/black blink).
+        float entranceT = entranceAnimator.updateFrame();
+        boolean entranceActiveThisFrame = entranceAnimator.isActive();
+
+        // Phase 1: Wait until the 3D panel is nearly done flying in (~72%) before launching the Genie window effect!
+        if (!genieOpenTriggered) {
+            viewport3D.prepareTargetForEntrance(screenWinX, screenWinY, uiScale,
+                    VIEW_X, VIEW_Y, VIEW_W, VIEW_H, resolution.size(), this::displayPixelsFor);
+            if (!entranceActiveThisFrame || entranceT >= 0.72f) {
+                genieOpenTriggered = true;
+                genieEffect.startOpen();
+            } else {
+                entranceAnimator.renderOverlay(gui, width, height, viewport3D, thickness, depthOffset, entranceT);
+                return;
+            }
+        }
+
+        if (genieEffect.isAnimating()) {
+            boolean wasClosing = genieEffect.isClosing();
+            // Always capture the genie FBO with the panel hidden when opening, because the live 3D overlay
+            // renders cleanly on top and hands off directly to the live viewport the exact frame Genie ends.
+            boolean stillAnimating = genieEffect.renderFrame(
+                    gui, width, height, screenWinX, screenWinY, scaledWinW, scaledWinH,
+                    InteractionHand.MAIN_HAND,
+                    () -> renderScaledWindow(gui, -1000, -1000, partialTick, !wasClosing));
+            if (stillAnimating) {
+                // Keep the arriving 3D panel smoothly floating on top while the Genie window pops open to catch it!
+                if (!wasClosing && !view2DMode) {
+                    if (entranceActiveThisFrame) {
+                        entranceAnimator.renderOverlay(gui, width, height, viewport3D, thickness, depthOffset, entranceT);
+                    } else {
+                        entranceAnimator.renderLandedOverlay(gui, viewport3D, thickness, depthOffset);
+                    }
+                }
+                return;
+            }
+            if (wasClosing) {
+                finishClosingNow();
+                return;
+            }
+            // Genie just finished on this frame: fall through directly into the normal live render below
+            // WITHOUT drawing a duplicate overlay on top of the already-finished frame.
+        }
+
+        renderTransparentBackground(gui);
+        boolean hideViewportBody = !view2DMode && entranceActiveThisFrame;
+        renderScaledWindow(gui, mouseX, mouseY, partialTick, hideViewportBody);
+
+        if (hideViewportBody) {
+            entranceAnimator.renderOverlay(gui, width, height, viewport3D, thickness, depthOffset, entranceT);
+        }
+
+        // Flush & clear depth buffer before modal popups so underlying EditBox / 3D layers can never bleed through!
+        if (colorPicker != null || texturePicker != null || cropOverlay != null || sharePopup != null) {
+            gui.flush();
+            com.mojang.blaze3d.systems.RenderSystem.clear(org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT,
+                    net.minecraft.client.Minecraft.ON_OSX);
+        }
+        if (colorPicker != null) colorPicker.render(gui, font, mouseX, mouseY);
+        if (texturePicker != null) texturePicker.render(gui, font, mouseX, mouseY);
+        if (cropOverlay != null) cropOverlay.render(gui, font, mouseX, mouseY);
+        if (sharePopup != null) sharePopup.render(gui, font, mouseX, mouseY);
+    }
+
+    private void renderScaledWindow(GuiGraphics gui, int screenMouseX, int screenMouseY, float partialTick,
+                                    boolean hideViewportBody) {
+        int localMouseX = (int) Math.floor(toLocalX(screenMouseX));
+        int localMouseY = (int) Math.floor(toLocalY(screenMouseY));
+
+        gui.pose().pushPose();
+        gui.pose().translate(screenWinX, screenWinY, 0.0f);
+        if (uiScale < 0.999f) {
+            gui.pose().scale(uiScale, uiScale, 1.0f);
+        }
+        renderWindowLocal(gui, localMouseX, localMouseY, screenMouseX, screenMouseY, partialTick, hideViewportBody);
+        gui.pose().popPose();
+    }
+
+    /** Renders the entire logical [0..WIN_W] x [0..WIN_H] window inside the scaled pose matrix. */
+    private void renderWindowLocal(GuiGraphics gui, int mouseX, int mouseY,
+                                   int screenMouseX, int screenMouseY, float partialTick,
+                                   boolean hideViewportBody) {
+        boolean modalOpen = colorPicker != null || texturePicker != null || cropOverlay != null || sharePopup != null;
+
+        // Main Aqua window chrome
+        gui.fill(0, 0, WIN_W, WIN_H, AquaTheme.WINDOW_BG_A);
+        gui.fillGradient(0, 0, WIN_W, 20, AquaTheme.TITLEBAR_TOP, AquaTheme.TITLEBAR_BOT);
+        gui.fillGradient(0, 20, WIN_W, 54, AquaTheme.TOOLBAR_TOP, AquaTheme.TOOLBAR_BOT);
+        gui.fillGradient(0, WIN_H - 24, WIN_W, WIN_H, AquaTheme.FOOTER_TOP, AquaTheme.FOOTER_BOT);
+        gui.renderOutline(0, 0, WIN_W, WIN_H, AquaTheme.BORDER_OUTER);
+
+        String header = titleSuffix.isEmpty() ? title.getString() : (title.getString() + " - " + titleSuffix);
+        AquaTheme.drawTextCentered(gui, font, header, WIN_W / 2, 6, AquaTheme.TEXT_PRIMARY);
+
+        // Toolbar Row 1 (y = 22): [3D/2D] | [16px] [32px] | [Extract] [Import] | [Back Mode] | [Side Mode]
+        int r1 = 22;
+        drawBtn(gui, 8, r1, 46, 14, view2DMode ? tr("gui.hexie.free_paint.mode_2d") : tr("gui.hexie.free_paint.mode_3d"),
+                mouseX, mouseY, !view2DMode);
+        drawBtn(gui, 58, r1, 34, 14, "16px", mouseX, mouseY, resolution == PaintResolution.RES_16);
+        drawBtn(gui, 94, r1, 34, 14, "32px", mouseX, mouseY, resolution == PaintResolution.RES_32);
+        drawBtn(gui, 132, r1, 66, 14, tr("gui.hexie.free_paint.extract_btn"), mouseX, mouseY, false);
+        drawBtn(gui, 200, r1, 62, 14, tr("gui.hexie.free_paint.import_btn"), mouseX, mouseY, false);
+        drawBtn(gui, 266, r1, 114, 14, backModeLabel(), mouseX, mouseY, false);
+        drawBtn(gui, 384, r1, 116, 14, sideModeLabel(), mouseX, mouseY, sideMode != PaintSideMode.AUTO_EDGE);
+
+        // Toolbar Row 2 (y = 38): Quick 6-Face Camera Snap + [Iso Reset] + [Lit/Flat] + [Wrap Front->Sides]
+        int r2 = 38;
+        int fx = 8;
+        for (PaintFace f : PaintFace.values()) {
+            drawBtn(gui, fx, r2, 34, 14, faceShortLabel(f), mouseX, mouseY, activeFace == f);
+            fx += 36;
+        }
+        drawBtn(gui, fx + 4, r2, 42, 14, tr("gui.hexie.free_paint.cam_reset"), mouseX, mouseY, false);
+        drawBtn(gui, fx + 48, r2, 46, 14, viewport3D.isShadingEnabled()
+                ? tr("gui.hexie.free_paint.lit") : tr("gui.hexie.free_paint.unlit"),
+                mouseX, mouseY, !viewport3D.isShadingEnabled());
+        drawBtn(gui, fx + 98, r2, 118, 14, tr("gui.hexie.free_paint.wrap_sides"), mouseX, mouseY, false);
+
+        // Left sidebar: Tools + Transform + Swatches
+        renderLeftPanel(gui, mouseX, mouseY);
+
+        // Center viewport: 3D Direct Painting (default) OR 2D Flat View of activeFace
+        if (!view2DMode) {
+            lastHoverHit = (modalOpen || hideViewportBody)
+                    ? null : viewport3D.pick(screenMouseX, screenMouseY, resolution.size(), thickness, depthOffset);
+            viewport3D.render(gui, VIEW_X, VIEW_Y, VIEW_W, VIEW_H,
+                    resolution.size(), thickness, depthOffset,
+                    showGrid, activeFace, lastHoverHit, hideViewportBody, this::displayPixelsFor);
+            String hud = hideViewportBody
+                    ? tr(entranceAnimator.currentStyle().langKey)
+                    : lastHoverHit != null
+                            ? faceShortLabel(lastHoverHit.face()) + " (" + lastHoverHit.px() + "," + lastHoverHit.py() + ")"
+                            : tr("gui.hexie.free_paint.viewport_hint");
+            gui.fill(VIEW_X + 3, VIEW_Y + VIEW_H - 13, VIEW_X + VIEW_W - 3, VIEW_Y + VIEW_H - 2, 0x9910141C);
+            AquaTheme.drawText(gui, font, AquaTheme.trimText(font, hud, VIEW_W - 10),
+                    VIEW_X + 6, VIEW_Y + VIEW_H - 11, 0xFFDCE7F5);
+        } else {
+            lastHoverHit = null;
+            render2DCanvas(gui, mouseX, mouseY, modalOpen);
+        }
+
+        // Geometry Controls beneath viewport: Thickness + Depth Offset
+        renderGeometryControls(gui, mouseX, mouseY);
+
+        // Right sidebar: Saved Liveries + Preset Name EditBox + Save Preset
+        renderRightPresetsPanel(gui, mouseX, mouseY, partialTick);
+
+        // Footer: Status + [Cancel] [Apply]
+        int fy = WIN_H - 21;
+        if (!statusMsg.isEmpty() && System.currentTimeMillis() < statusUntilMs) {
+            AquaTheme.drawText(gui, font, AquaTheme.trimText(font, statusMsg, 330), 10, fy + 4, AquaTheme.TEXT_HEADER_NAVY);
+        } else {
+            AquaTheme.drawText(gui, font, AquaTheme.trimText(font, tr("gui.hexie.free_paint.footer_hint_3d"), 334),
+                    10, fy + 4, AquaTheme.TEXT_SECONDARY);
+        }
+        drawBtn(gui, WIN_W - 154, fy, 68, 17, Component.translatable("gui.cancel").getString(), mouseX, mouseY, false);
+        drawBtn(gui, WIN_W - 80, fy, 72, 17, tr("gui.hexie.free_paint.apply"), mouseX, mouseY, true);
+    }
+
+    private void renderLeftPanel(GuiGraphics gui, int mouseX, int mouseY) {
+        int lx = 8;
+        int ly = 58;
+        gui.fill(lx - 2, ly - 2, lx + 92, WIN_H - 28, AquaTheme.SIDEBAR_BG);
+        gui.renderOutline(lx - 2, ly - 2, 94, WIN_H - 84, AquaTheme.BORDER_INNER);
+
+        String[] toolLabels = {
+                tr("gui.hexie.free_paint.tool_brush"),
+                tr("gui.hexie.free_paint.tool_eraser"),
+                tr("gui.hexie.free_paint.tool_fill"),
+                tr("gui.hexie.free_paint.tool_line"),
+                tr("gui.hexie.free_paint.tool_rect"),
+                tr("gui.hexie.free_paint.tool_pick")
+        };
+        Tool[] tools = Tool.values();
+        for (int i = 0; i < tools.length; i++) {
+            int bx = lx + (i % 2) * 45;
+            int by = ly + (i / 2) * 17;
+            drawBtn(gui, bx, by, 43, 15, toolLabels[i], mouseX, mouseY, tool == tools[i]);
+        }
+
+        int uy = ly + 56;
+        drawBtn(gui, lx, uy, 28, 14, "H<>", mouseX, mouseY, false);
+        drawBtn(gui, lx + 30, uy, 28, 14, "V<>", mouseX, mouseY, false);
+        drawBtn(gui, lx + 60, uy, 28, 14, "90°", mouseX, mouseY, false);
+        drawBtn(gui, lx, uy + 16, 28, 14, tr("gui.hexie.free_paint.grid"), mouseX, mouseY, showGrid);
+        drawBtn(gui, lx + 30, uy + 16, 28, 14, "<-", mouseX, mouseY, false);
+        drawBtn(gui, lx + 60, uy + 16, 28, 14, "->", mouseX, mouseY, false);
+
+        int cy = uy + 38;
+        AquaTheme.drawText(gui, font, tr("gui.hexie.free_paint.color"), lx, cy, AquaTheme.TEXT_PRIMARY);
+        int swX = lx + 42, swY = cy - 2;
+        gui.fill(swX, swY, swX + 46, swY + 14, 0xFF000000 | currentColorRgb);
+        gui.renderOutline(swX, swY, 46, 14, AquaTheme.BORDER_OUTER);
+
+        int py = cy + 18;
+        for (int i = 0; i < RAILWAY_SWATCHES.length; i++) {
+            int sx = lx + (i % 4) * 22;
+            int sy = py + (i / 4) * 18;
+            int rgb = RAILWAY_SWATCHES[i];
+            gui.fill(sx, sy, sx + 19, sy + 15, 0xFF000000 | rgb);
+            gui.renderOutline(sx, sy, 19, 15, rgb == currentColorRgb ? AquaTheme.AQUA_BLUE : AquaTheme.BORDER_OUTER);
+        }
+
+        int infoY = py + 62;
+        int effW = activeFace.effectiveWidth(resolution.size(), thickness);
+        int effH = activeFace.effectiveHeight(resolution.size(), thickness);
+        AquaTheme.drawText(gui, font, faceShortLabel(activeFace) + " " + effW + "x" + effH, lx, infoY, AquaTheme.TEXT_HEADER_NAVY);
+    }
+
+    private void render2DCanvas(GuiGraphics gui, int mouseX, int mouseY, boolean modalOpen) {
+        gui.fill(VIEW_X, VIEW_Y, VIEW_X + VIEW_W, VIEW_Y + VIEW_H, 0xFF20252E);
+        int sz = resolution.size();
+        int effW = activeFace.effectiveWidth(sz, thickness);
+        int effH = activeFace.effectiveHeight(sz, thickness);
+        int cell = Math.max(4, Math.min((VIEW_W - 12) / effW, (VIEW_H - 22) / effH));
+        int cw = effW * cell;
+        int ch = effH * cell;
+        int cx = VIEW_X + (VIEW_W - cw) / 2;
+        int cy = VIEW_Y + (VIEW_H - 14 - ch) / 2;
+
+        int[] display = displayPixelsFor(activeFace);
+        for (int y = 0; y < effH; y++) {
+            for (int x = 0; x < effW; x++) {
+                int rx = cx + x * cell;
+                int ry = cy + y * cell;
+                int bg = ((x + y) & 1) == 0 ? 0xFFD0D4DA : 0xFFB4B9C2;
+                gui.fill(rx, ry, rx + cell, ry + cell, bg);
+                int argb = display[y * sz + x];
+                if (((argb >>> 24) & 0xFF) > 0) {
+                    gui.fill(rx, ry, rx + cell, ry + cell, argb);
+                }
+                if (showGrid && cell >= 5) {
+                    gui.fill(rx, ry, rx + cell, ry + 1, 0x22000000);
+                    gui.fill(rx, ry, rx + 1, ry + cell, 0x22000000);
+                }
+            }
+        }
+        gui.renderOutline(cx - 1, cy - 1, cw + 2, ch + 2, AquaTheme.AQUA_BLUE);
+
+        boolean locked = activeFace == PaintFace.BACK && backMode != PaintBackMode.INDEPENDENT;
+        if (!locked && !modalOpen && mouseX >= cx && mouseX < cx + cw && mouseY >= cy && mouseY < cy + ch) {
+            int px = (mouseX - cx) / cell;
+            int py = (mouseY - cy) / cell;
+            gui.renderOutline(cx + px * cell, cy + py * cell, cell, cell, 0xFFFFFFFF);
+        }
+        if (locked) {
+            gui.fill(VIEW_X + 4, VIEW_Y + VIEW_H - 18, VIEW_X + VIEW_W - 4, VIEW_Y + VIEW_H - 2, 0xCC181E28);
+            AquaTheme.drawTextCentered(gui, font, tr("gui.hexie.free_paint.back_readonly"),
+                    VIEW_X + VIEW_W / 2, VIEW_Y + VIEW_H - 14, 0xFFE6C229);
+        }
+        gui.renderOutline(VIEW_X, VIEW_Y, VIEW_W, VIEW_H, 0xFF4A5568);
+    }
+
+    private void renderGeometryControls(GuiGraphics gui, int mouseX, int mouseY) {
+        int gy = VIEW_Y + VIEW_H + 6;
+        // Thickness row
+        drawBtn(gui, VIEW_X, gy, 18, 15, "-", mouseX, mouseY, false);
+        AquaTheme.drawTextCentered(gui, font, tr("gui.hexie.free_paint.thickness", thickness),
+                VIEW_X + 51, gy + 4, AquaTheme.TEXT_PRIMARY);
+        drawBtn(gui, VIEW_X + 84, gy, 18, 15, "+", mouseX, mouseY, false);
+
+        // Depth Offset row (supports -8 .. +(16 - thickness))
+        int ox = VIEW_X + 106;
+        drawBtn(gui, ox, gy, 18, 15, "-", mouseX, mouseY, false);
+        AquaTheme.drawTextCentered(gui, font, tr("gui.hexie.free_paint.offset", depthOffset),
+                ox + 49, gy + 4, AquaTheme.TEXT_PRIMARY);
+        drawBtn(gui, ox + 80, gy, 18, 15, "+", mouseX, mouseY, false);
+
+        // Clean shadow-free hint line below
+        AquaTheme.drawTextCentered(gui, font,
+                AquaTheme.trimText(font, tr("gui.hexie.free_paint.geom_live_hint"), VIEW_W + 4),
+                VIEW_X + VIEW_W / 2, gy + 19, AquaTheme.TEXT_SECONDARY);
+    }
+
+    private void renderRightPresetsPanel(GuiGraphics gui, int mouseX, int mouseY, float partialTick) {
+        int rx = 316;
+        int ry = 58;
+        int rw = WIN_W - 324;
+        int rh = 176;
+
+        gui.fill(rx, ry, rx + rw, ry + rh, AquaTheme.SIDEBAR_BG);
+        gui.renderOutline(rx, ry, rw, rh, AquaTheme.BORDER_INNER);
+        AquaTheme.drawText(gui, font, Component.translatable("gui.hexie.free_paint.presets_title"),
+                rx + 6, ry + 5, AquaTheme.TEXT_HEADER_NAVY);
+
+        var client = HexieBridges.Client.freePaintClient();
+        List<PaintPresetEntry> presets = client != null ? client.savedPresets() : List.of();
+        int rowY = ry + 19;
+        int rowH = 22;
+        int maxVisible = 6;
+        for (int i = 0; i < maxVisible; i++) {
+            int idx = presetScroll + i;
+            if (idx >= presets.size()) break;
+            PaintPresetEntry entry = presets.get(idx);
+            int y0 = rowY + i * (rowH + 1);
+            int delX = rx + rw - 20;
+            int expX = rx + rw - 36;
+            boolean hov = mouseX >= rx + 4 && mouseX < expX - 2 && mouseY >= y0 && mouseY < y0 + rowH;
+            boolean selected = entry.id().equals(presetId);
+            gui.fill(rx + 4, y0, rx + rw - 4, y0 + rowH,
+                    selected ? 0xFFC5DFFF : (hov ? 0xFFE4ECF7 : 0xFFF5F7FA));
+            gui.renderOutline(rx + 4, y0, rw - 8, rowH, selected ? AquaTheme.AQUA_BLUE : AquaTheme.BORDER_INNER);
+
+            gui.fill(rx + 7, y0 + 4, rx + 21, y0 + rowH - 4, 0xFF000000 | entry.config().edgeColorRgb());
+            gui.renderOutline(rx + 7, y0 + 4, 14, rowH - 8, AquaTheme.BORDER_OUTER);
+
+            String label = AquaTheme.trimText(font, entry.name(), rw - 70);
+            AquaTheme.drawText(gui, font, label, rx + 25, y0 + 3, AquaTheme.TEXT_PRIMARY);
+            String meta = entry.config().resolution().size() + "px  T:" + entry.config().thickness();
+            AquaTheme.drawText(gui, font, meta, rx + 25, y0 + 12, AquaTheme.TEXT_SECONDARY);
+
+            // Quick export preset to .minecraft/CRHpanel/*.crhpanel
+            boolean expHov = mouseX >= expX && mouseX < expX + 14 && mouseY >= y0 + 4 && mouseY < y0 + 18;
+            gui.fill(expX, y0 + 4, expX + 14, y0 + 18, expHov ? AquaTheme.AQUA_BLUE : 0xFFD4DBE5);
+            AquaTheme.drawTextCentered(gui, font, "^", expX + 7, y0 + 7, expHov ? 0xFFFFFFFF : AquaTheme.TEXT_HEADER_NAVY);
+
+            boolean delHov = mouseX >= delX && mouseX < delX + 14 && mouseY >= y0 + 4 && mouseY < y0 + 18;
+            gui.fill(delX, y0 + 4, delX + 14, y0 + 18, delHov ? 0xFFD94A4A : 0xFFD4DBE5);
+            AquaTheme.drawTextCentered(gui, font, "x", delX + 7, y0 + 7, delHov ? 0xFFFFFFFF : AquaTheme.TEXT_SECONDARY);
+        }
+
+        if (presets.isEmpty()) {
+            AquaTheme.drawTextCentered(gui, font, tr("gui.hexie.free_paint.no_presets"), rx + rw / 2, ry + 84, AquaTheme.TEXT_DISABLED);
+        }
+
+        if (presetNameBox != null) {
+            if (colorPicker == null && texturePicker == null && cropOverlay == null && sharePopup == null) {
+                presetNameBox.render(gui, mouseX, mouseY, partialTick);
+            } else {
+                // Draw inert box placeholder while a modal popup is open so vanilla EditBox's internal font Z can't bleed over.
+                gui.fill(318, 240, 318 + 114, 240 + 16, 0xFF000000);
+                gui.renderOutline(318, 240, 114, 16, AquaTheme.BORDER_INNER);
+            }
+        }
+        drawBtn(gui, 436, 240, 64, 16, tr("gui.hexie.free_paint.save_preset"), mouseX, mouseY, true);
+        drawBtn(gui, 318, 260, 182, 16, tr("gui.hexie.free_paint.share_btn"), mouseX, mouseY, false);
+    }
+
+    private void drawBtn(GuiGraphics gui, int bx, int by, int bw, int bh, String label, int mx, int my, boolean active) {
+        boolean hov = mx >= bx && mx < bx + bw && my >= by && my < by + bh;
+        int top = active ? (hov ? 0xFF4CA2FF : 0xFF348CF2) : (hov ? 0xFFE6EDF6 : 0xFFECEFF4);
+        int bot = active ? (hov ? 0xFF287EE0 : 0xFF1E6ED0) : (hov ? 0xFFCFD8E6 : 0xFFD4DBE5);
+        gui.fillGradient(bx, by, bx + bw, by + bh, top, bot);
+        gui.renderOutline(bx, by, bw, bh, active ? 0xFF1A56A6 : AquaTheme.BORDER_OUTER);
+        AquaTheme.drawTextCentered(gui, font, AquaTheme.trimText(font, label, bw - 4),
+                bx + bw / 2, by + (bh - 8) / 2, active ? 0xFFFFFFFF : AquaTheme.TEXT_PRIMARY);
+    }
+
+    private String backModeLabel() {
+        return switch (backMode) {
+            case INDEPENDENT -> tr("gui.hexie.free_paint.back_independent");
+            case MIRROR_FRONT -> tr("gui.hexie.free_paint.back_mirror");
+            case DEFAULT_25G_BACK -> tr("gui.hexie.free_paint.back_25g");
+        };
+    }
+
+    private String sideModeLabel() {
+        return switch (sideMode) {
+            case AUTO_EDGE -> tr("gui.hexie.free_paint.side_auto");
+            case UNIFIED_SIDE -> tr("gui.hexie.free_paint.side_unified");
+            case INDEPENDENT_SIDES -> tr("gui.hexie.free_paint.side_independent");
+        };
+    }
+
+    private static String faceShortLabel(PaintFace f) {
+        return switch (f) {
+            case FRONT -> tr("gui.hexie.free_paint.front");
+            case BACK -> tr("gui.hexie.free_paint.back");
+            case TOP -> tr("gui.hexie.free_paint.face_top");
+            case BOTTOM -> tr("gui.hexie.free_paint.face_bottom");
+            case LEFT -> tr("gui.hexie.free_paint.face_left");
+            case RIGHT -> tr("gui.hexie.free_paint.face_right");
+        };
+    }
+
+    private static String tr(String key, Object... args) {
+        return Component.translatable(key, args).getString();
+    }
+
+    private static boolean isInViewportLocal(double lx, double ly) {
+        return lx >= VIEW_X && lx < VIEW_X + VIEW_W && ly >= VIEW_Y && ly < VIEW_Y + VIEW_H;
+    }
+
+    private int[] pick2DPixel(double lx, double ly) {
+        int sz = resolution.size();
+        int effW = activeFace.effectiveWidth(sz, thickness);
+        int effH = activeFace.effectiveHeight(sz, thickness);
+        int cell = Math.max(4, Math.min((VIEW_W - 12) / effW, (VIEW_H - 22) / effH));
+        int cw = effW * cell;
+        int ch = effH * cell;
+        int cx = VIEW_X + (VIEW_W - cw) / 2;
+        int cy = VIEW_Y + (VIEW_H - 14 - ch) / 2;
+        if (lx < cx || lx >= cx + cw || ly < cy || ly >= cy + ch) return null;
+        int px = Math.clamp((int) ((lx - cx) / cell), 0, effW - 1);
+        int py = Math.clamp((int) ((ly - cy) / cell), 0, effH - 1);
+        return new int[]{px, py};
+    }
+
+    private void applyToolAt(PaintFace face, int px, int py) {
+        int sz = resolution.size();
+        int effW = face.effectiveWidth(sz, thickness);
+        int effH = face.effectiveHeight(sz, thickness);
+        if (px < 0 || py < 0 || px >= effW || py >= effH) return;
+
+        if (tool == Tool.EYEDROPPER) {
+            int sampled = displayPixelsFor(face)[py * sz + px];
+            if (((sampled >>> 24) & 0xFF) > 0) {
+                currentColorRgb = sampled & 0xFFFFFF;
+                tool = Tool.BRUSH;
+            }
+            return;
+        }
+        PaintFace slot = storageFace(face);
+        int[] pixels = facePixels.get(slot);
+        switch (tool) {
+            case BRUSH -> {
+                pixels[py * sz + px] = 0xFF000000 | currentColorRgb;
+                customizedFaces.add(slot);
+                markAffectedFacesDirty(face);
+            }
+            case ERASER -> {
+                pixels[py * sz + px] = 0x00000000;
+                customizedFaces.add(slot);
+                markAffectedFacesDirty(face);
+            }
+            case FILL -> {
+                floodFill(pixels, sz, effW, effH, px, py, 0xFF000000 | currentColorRgb);
+                customizedFaces.add(slot);
+                markAffectedFacesDirty(face);
+            }
+            default -> {}
+        }
+    }
+
+    private void paintInterpolatedStroke(PaintFace face, int x0, int y0, int x1, int y1) {
+        int dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+        int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+        int err = dx - dy;
+        int cx = x0, cy = y0;
+        while (true) {
+            applyToolAt(face, cx, cy);
+            if (cx == x1 && cy == y1) break;
+            int e2 = 2 * err;
+            if (e2 > -dy) { err -= dy; cx += sx; }
+            if (e2 < dx) { err += dx; cy += sy; }
+        }
+    }
+
+    private static void floodFill(int[] px, int stride, int effW, int effH, int sx, int sy, int replacement) {
+        int target = px[sy * stride + sx];
+        if (target == replacement) return;
+        Deque<Integer> q = new ArrayDeque<>();
+        q.add(sy * stride + sx);
+        while (!q.isEmpty()) {
+            int idx = q.poll();
+            if (px[idx] != target) continue;
+            px[idx] = replacement;
+            int x = idx % stride;
+            int y = idx / stride;
+            if (x > 0 && px[idx - 1] == target) q.add(idx - 1);
+            if (x + 1 < effW && px[idx + 1] == target) q.add(idx + 1);
+            if (y > 0 && px[idx - stride] == target) q.add(idx - stride);
+            if (y + 1 < effH && px[idx + stride] == target) q.add(idx + stride);
+        }
+    }
+
+    private void applyLinePreview(PaintFace face, int x0, int y0, int x1, int y1) {
+        if (shapeBaseSnapshot == null) return;
+        int sz = resolution.size();
+        int effW = face.effectiveWidth(sz, thickness);
+        int effH = face.effectiveHeight(sz, thickness);
+        int[] dst = shapeBaseSnapshot.clone();
+        int col = 0xFF000000 | currentColorRgb;
+        int dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+        int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+        int err = dx - dy;
+        int cx = x0, cy = y0;
+        while (true) {
+            if (cx >= 0 && cy >= 0 && cx < effW && cy < effH) dst[cy * sz + cx] = col;
+            if (cx == x1 && cy == y1) break;
+            int e2 = 2 * err;
+            if (e2 > -dy) { err -= dy; cx += sx; }
+            if (e2 < dx) { err += dx; cy += sy; }
+        }
+        PaintFace slot = storageFace(face);
+        facePixels.put(slot, dst);
+        customizedFaces.add(slot);
+        markAffectedFacesDirty(face);
+    }
+
+    private void applyRectPreview(PaintFace face, int x0, int y0, int x1, int y1) {
+        if (shapeBaseSnapshot == null) return;
+        int sz = resolution.size();
+        int effW = face.effectiveWidth(sz, thickness);
+        int effH = face.effectiveHeight(sz, thickness);
+        int[] dst = shapeBaseSnapshot.clone();
+        int col = 0xFF000000 | currentColorRgb;
+        int minX = Math.max(0, Math.min(x0, x1)), maxX = Math.min(effW - 1, Math.max(x0, x1));
+        int minY = Math.max(0, Math.min(y0, y1)), maxY = Math.min(effH - 1, Math.max(y0, y1));
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                dst[y * sz + x] = col;
+            }
+        }
+        PaintFace slot = storageFace(face);
+        facePixels.put(slot, dst);
+        customizedFaces.add(slot);
+        markAffectedFacesDirty(face);
+    }
+
+    private void flipHorizontal() {
+        if (!prepareFaceForEdit(activeFace)) return;
+        pushUndoSnapshot(activeFace);
+        int sz = resolution.size();
+        int effW = activeFace.effectiveWidth(sz, thickness);
+        int effH = activeFace.effectiveHeight(sz, thickness);
+        PaintFace slot = storageFace(activeFace);
+        int[] src = facePixels.get(slot);
+        int[] dst = src.clone();
+        for (int y = 0; y < effH; y++) {
+            for (int x = 0; x < effW; x++) {
+                dst[y * sz + x] = src[y * sz + (effW - 1 - x)];
+            }
+        }
+        facePixels.put(slot, dst);
+        customizedFaces.add(slot);
+        markAffectedFacesDirty(activeFace);
+    }
+
+    private void flipVertical() {
+        if (!prepareFaceForEdit(activeFace)) return;
+        pushUndoSnapshot(activeFace);
+        int sz = resolution.size();
+        int effW = activeFace.effectiveWidth(sz, thickness);
+        int effH = activeFace.effectiveHeight(sz, thickness);
+        PaintFace slot = storageFace(activeFace);
+        int[] src = facePixels.get(slot);
+        int[] dst = src.clone();
+        for (int y = 0; y < effH; y++) {
+            for (int x = 0; x < effW; x++) {
+                dst[y * sz + x] = src[(effH - 1 - y) * sz + x];
+            }
+        }
+        facePixels.put(slot, dst);
+        customizedFaces.add(slot);
+        markAffectedFacesDirty(activeFace);
+    }
+
+    private void rotate90() {
+        if (!prepareFaceForEdit(activeFace)) return;
+        pushUndoSnapshot(activeFace);
+        int sz = resolution.size();
+        PaintFace slot = storageFace(activeFace);
+        int[] src = facePixels.get(slot);
+        int[] dst = new int[sz * sz];
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                dst[x * sz + (sz - 1 - y)] = src[y * sz + x];
+            }
+        }
+        facePixels.put(slot, dst);
+        customizedFaces.add(slot);
+        markAffectedFacesDirty(activeFace);
+    }
+
+    private void beginPaintOnFace(PaintFace face, int px, int py) {
+        if (tool == Tool.EYEDROPPER) {
+            activeFace = face;
+            applyToolAt(face, px, py);
+            return;
+        }
+        if (!prepareFaceForEdit(face)) return;
+        PaintFace slot = storageFace(face);
+        pushUndoSnapshot(face);
+        strokeFace = face;
+        lastPaintX = px;
+        lastPaintY = py;
+        if (tool == Tool.LINE || tool == Tool.RECT) {
+            shapeBaseSnapshot = facePixels.get(slot).clone();
+            shapeStartX = px;
+            shapeStartY = py;
+            shapeHoverX = px;
+            shapeHoverY = py;
+            paintingStroke = true;
+            if (tool == Tool.LINE) applyLinePreview(face, px, py, px, py);
+            else applyRectPreview(face, px, py, px, py);
+        } else {
+            paintingStroke = (tool == Tool.BRUSH || tool == Tool.ERASER);
+            applyToolAt(face, px, py);
+        }
+    }
+
+    @Override
+    public boolean mouseClicked(double screenMx, double screenMy, int button) {
+        if (genieEffect.isAnimating()) return true;
+        if (entranceAnimator.isActive()) {
+            entranceAnimator.finishImmediately();
+            if (!genieOpenTriggered) {
+                genieOpenTriggered = true;
+                genieEffect.startOpen();
+            }
+            return true;
+        }
+        if (sharePopup != null) return sharePopup.mouseClicked(screenMx, screenMy, button);
+        if (cropOverlay != null) return cropOverlay.mouseClicked(screenMx, screenMy, button);
+        if (texturePicker != null) return texturePicker.mouseClicked(screenMx, screenMy, button);
+        if (colorPicker != null) {
+            if (colorPicker.mouseClicked(screenMx, screenMy, button)) return true;
+            colorPicker = null;
+            return true;
+        }
+
+        double mx = toLocalX(screenMx);
+        double my = toLocalY(screenMy);
+
+        // Route to presetNameBox in logical coordinates so focus & caret work identically at any uiScale
+        if (presetNameBox != null) {
+            if (presetNameBox.mouseClicked(mx, my, button)) {
+                setFocused(presetNameBox);
+                return true;
+            } else if (getFocused() == presetNameBox) {
+                presetNameBox.setFocused(false);
+                setFocused(null);
+            }
+        }
+
+        // Viewport interactions (3D or 2D)
+        if (isInViewportLocal(mx, my)) {
+            if (!view2DMode) {
+                if (button == 1) {
+                    if (hasShiftDown()) panning3D = true;
+                    else orbiting3D = true;
+                    return true;
+                }
+                if (button == 2) {
+                    panning3D = true;
+                    return true;
+                }
+                if (button == 0) {
+                    var hit = viewport3D.pick(screenMx, screenMy, resolution.size(), thickness, depthOffset);
+                    if (hit != null) {
+                        if (hasAltDown()) {
+                            int c = displayPixelsFor(hit.face())[hit.py() * resolution.size() + hit.px()];
+                            if (((c >>> 24) & 0xFF) > 0) currentColorRgb = c & 0xFFFFFF;
+                            activeFace = hit.face();
+                        } else {
+                            beginPaintOnFace(hit.face(), hit.px(), hit.py());
+                        }
+                    } else {
+                        orbiting3D = true;
+                    }
+                    return true;
+                }
+            } else {
+                int[] p2 = pick2DPixel(mx, my);
+                if (p2 != null) {
+                    if (button == 1) {
+                        int c = displayPixelsFor(activeFace)[p2[1] * resolution.size() + p2[0]];
+                        if (((c >>> 24) & 0xFF) > 0) currentColorRgb = c & 0xFFFFFF;
+                        return true;
+                    }
+                    if (button == 0) {
+                        beginPaintOnFace(activeFace, p2[0], p2[1]);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (button != 0) return false;
+
+        // Toolbar Row 1
+        int r1 = 22;
+        if (hit(mx, my, 8, r1, 46, 14)) { view2DMode = !view2DMode; return true; }
+        if (hit(mx, my, 58, r1, 34, 14)) { switchResolution(PaintResolution.RES_16); return true; }
+        if (hit(mx, my, 94, r1, 34, 14)) { switchResolution(PaintResolution.RES_32); return true; }
+        if (hit(mx, my, 132, r1, 66, 14)) {
+            if (!prepareFaceForEdit(activeFace)) return true;
+            texturePicker = new CarriageTexturePickerPopup(width, height, resolution.size(), pixels -> {
+                pushUndoSnapshot(activeFace);
+                PaintFace slot = storageFace(activeFace);
+                facePixels.put(slot, pixels);
+                customizedFaces.add(slot);
+                markAffectedFacesDirty(activeFace);
+                setStatus(tr("gui.hexie.free_paint.extracted_ok"));
+            }, () -> texturePicker = null);
+            return true;
+        }
+        if (hit(mx, my, 200, r1, 62, 14)) {
+            if (!prepareFaceForEdit(activeFace)) return true;
+            int sz = resolution.size();
+            int effW = activeFace.effectiveWidth(sz, thickness);
+            int effH = activeFace.effectiveHeight(sz, thickness);
+            ImageImportCropOverlay.openFilePickerAsync(img -> {
+                if (cropOverlay != null) cropOverlay.close();
+                cropOverlay = new ImageImportCropOverlay(width, height, effW, effH, img, res -> {
+                    pushUndoSnapshot(activeFace);
+                    PaintFace slot = storageFace(activeFace);
+                    int[] dst = facePixels.get(slot).clone();
+                    for (int py = 0; py < res.height(); py++) {
+                        for (int px = 0; px < res.width(); px++) {
+                            int src = res.argbPixels()[py * res.width() + px];
+                            int idx = py * sz + px;
+                            if (res.compositeAlpha()) {
+                                int sa = (src >>> 24) & 0xFF;
+                                if (sa == 255) dst[idx] = src;
+                                else if (sa > 0) {
+                                    int d = dst[idx];
+                                    int dr = (d >>> 16) & 0xFF, dg = (d >>> 8) & 0xFF, db = d & 0xFF;
+                                    int sr = (src >>> 16) & 0xFF, sg = (src >>> 8) & 0xFF, sb = src & 0xFF;
+                                    int inv = 255 - sa;
+                                    dst[idx] = 0xFF000000
+                                            | (((sr * sa + dr * inv) / 255) << 16)
+                                            | (((sg * sa + dg * inv) / 255) << 8)
+                                            | ((sb * sa + db * inv) / 255);
+                                }
+                            } else {
+                                dst[idx] = src;
+                            }
+                        }
+                    }
+                    facePixels.put(slot, dst);
+                    customizedFaces.add(slot);
+                    markAffectedFacesDirty(activeFace);
+                    cropOverlay = null;
+                    setStatus(tr("gui.hexie.free_paint.imported_ok"));
+                }, () -> cropOverlay = null);
+            }, this::setStatus);
+            return true;
+        }
+        if (hit(mx, my, 266, r1, 114, 14)) {
+            backMode = backMode.next();
+            viewport3D.markFaceDirty(PaintFace.BACK);
+            return true;
+        }
+        if (hit(mx, my, 384, r1, 116, 14)) {
+            sideMode = sideMode.next();
+            viewport3D.markAllDirty();
+            return true;
+        }
+
+        // Toolbar Row 2: 6 face quick-snaps + Iso Reset + Shading + Wrap Sides
+        int r2 = 38;
+        int fx = 8;
+        for (PaintFace f : PaintFace.values()) {
+            if (hit(mx, my, fx, r2, 34, 14)) {
+                activeFace = f;
+                if (!view2DMode) viewport3D.snapToFace(f);
+                return true;
+            }
+            fx += 36;
+        }
+        if (hit(mx, my, fx + 4, r2, 42, 14)) {
+            viewport3D.snapIsoReset();
+            if (hasShiftDown() && !view2DMode) {
+                entranceAnimator.startRandom(worldAnchor);
+                setStatus(tr(entranceAnimator.currentStyle().langKey));
+            }
+            return true;
+        }
+        if (hit(mx, my, fx + 48, r2, 46, 14)) {
+            viewport3D.toggleShading();
+            return true;
+        }
+        if (hit(mx, my, fx + 98, r2, 118, 14)) {
+            wrapFrontEdgesToSides();
+            return true;
+        }
+
+        // Left tool panel
+        int lx = 8, ly = 58;
+        Tool[] tools = Tool.values();
+        for (int i = 0; i < tools.length; i++) {
+            int bx = lx + (i % 2) * 45;
+            int by = ly + (i / 2) * 17;
+            if (hit(mx, my, bx, by, 43, 15)) { tool = tools[i]; return true; }
+        }
+        int uy = ly + 56;
+        if (hit(mx, my, lx, uy, 28, 14)) { flipHorizontal(); return true; }
+        if (hit(mx, my, lx + 30, uy, 28, 14)) { flipVertical(); return true; }
+        if (hit(mx, my, lx + 60, uy, 28, 14)) { rotate90(); return true; }
+        if (hit(mx, my, lx, uy + 16, 28, 14)) { showGrid = !showGrid; return true; }
+        if (hit(mx, my, lx + 30, uy + 16, 28, 14)) { undo(); return true; }
+        if (hit(mx, my, lx + 60, uy + 16, 28, 14)) { redo(); return true; }
+
+        int cy = uy + 38;
+        if (hit(mx, my, lx + 42, cy - 2, 46, 14)) {
+            int pickerX = screenWinX + Math.round((lx + 96) * uiScale);
+            int pickerY = screenWinY + Math.round(cy * uiScale);
+            colorPicker = new AquaColorPicker(pickerX, pickerY, width, height, currentColorRgb,
+                    rgb -> currentColorRgb = rgb & 0xFFFFFF, () -> colorPicker = null);
+            return true;
+        }
+        int py = cy + 18;
+        for (int i = 0; i < RAILWAY_SWATCHES.length; i++) {
+            int sx = lx + (i % 4) * 22;
+            int sy = py + (i / 4) * 18;
+            if (hit(mx, my, sx, sy, 19, 15)) {
+                currentColorRgb = RAILWAY_SWATCHES[i];
+                if (tool == Tool.ERASER) tool = Tool.BRUSH;
+                return true;
+            }
+        }
+
+        // Geometry controls
+        int gy = VIEW_Y + VIEW_H + 6;
+        if (hit(mx, my, VIEW_X, gy, 18, 15)) {
+            thickness = PaintLimits.clampThickness(thickness - 1);
+            return true;
+        }
+        if (hit(mx, my, VIEW_X + 84, gy, 18, 15)) {
+            thickness = PaintLimits.clampThickness(thickness + 1);
+            depthOffset = Math.min(depthOffset, Math.max(0, 16 - thickness));
+            return true;
+        }
+        int ox = VIEW_X + 106;
+        int maxAllowedOffset = Math.max(0, 16 - thickness);
+        if (hit(mx, my, ox, gy, 18, 15)) {
+            depthOffset = Math.max(PaintLimits.MIN_DEPTH_OFFSET, Math.min(maxAllowedOffset, depthOffset - 1));
+            return true;
+        }
+        if (hit(mx, my, ox + 80, gy, 18, 15)) {
+            depthOffset = Math.max(PaintLimits.MIN_DEPTH_OFFSET, Math.min(maxAllowedOffset, depthOffset + 1));
+            return true;
+        }
+
+        // Right presets list
+        int rx = 316, ry = 58, rw = WIN_W - 324;
+        var client = HexieBridges.Client.freePaintClient();
+        List<PaintPresetEntry> presets = client != null ? client.savedPresets() : List.of();
+        int rowY = ry + 19, rowH = 22;
+        for (int i = 0; i < 6; i++) {
+            int idx = presetScroll + i;
+            if (idx >= presets.size()) break;
+            PaintPresetEntry entry = presets.get(idx);
+            int y0 = rowY + i * (rowH + 1);
+            int delX = rx + rw - 20;
+            int expX = rx + rw - 36;
+            if (hit(mx, my, delX, y0 + 4, 14, 14)) {
+                HexieBridges.sync().sendFreePaintPresetDelete(entry.id());
+                if (entry.id().equals(presetId)) presetId = "";
+                return true;
+            }
+            if (hit(mx, my, expX, y0 + 4, 14, 14)) {
+                exportPresetQuick(entry);
+                return true;
+            }
+            if (hit(mx, my, rx + 4, y0, rw - 44, rowH)) {
+                loadPresetIntoCanvas(entry);
+                return true;
+            }
+        }
+
+        if (hit(mx, my, 436, 240, 64, 16)) {
+            commitSavePreset();
+            return true;
+        }
+        if (hit(mx, my, 318, 260, 182, 16)) {
+            if (sharePopup != null) sharePopup.close();
+            String initName = presetNameBox != null ? presetNameBox.getValue().trim() : "";
+            sharePopup = new CrhPanelSharePopup(
+                    width, height, initName,
+                    this::buildPanelDataFromWorkspace,
+                    imported -> {
+                        sharePopup = null;
+                        applyImportedPanelData(imported);
+                    },
+                    () -> sharePopup = null
+            );
+            return true;
+        }
+
+        int fy = WIN_H - 21;
+        if (hit(mx, my, WIN_W - 154, fy, 68, 17)) { onClose(); return true; }
+        if (hit(mx, my, WIN_W - 80, fy, 72, 17)) { commitApplyAndClose(); return true; }
+
+        return false;
+    }
+
+    @Override
+    public boolean mouseDragged(double screenMx, double screenMy, int button, double dx, double dy) {
+        if (genieEffect.isAnimating()) return true;
+        if (sharePopup != null) return true;
+        if (cropOverlay != null) return cropOverlay.mouseDragged(screenMx, screenMy, button);
+        if (colorPicker != null) return colorPicker.mouseDragged(screenMx, screenMy);
+
+        if (!view2DMode) {
+            if (orbiting3D) {
+                viewport3D.orbit(dx / uiScale, dy / uiScale);
+                return true;
+            }
+            if (panning3D) {
+                viewport3D.pan(dx / uiScale, dy / uiScale);
+                return true;
+            }
+            if (paintingStroke && button == 0) {
+                var hit = viewport3D.pick(screenMx, screenMy, resolution.size(), thickness, depthOffset);
+                if (hit != null) {
+                    if (tool == Tool.LINE || tool == Tool.RECT) {
+                        if (hit.face() == strokeFace && (hit.px() != shapeHoverX || hit.py() != shapeHoverY)) {
+                            shapeHoverX = hit.px();
+                            shapeHoverY = hit.py();
+                            if (tool == Tool.LINE) applyLinePreview(strokeFace, shapeStartX, shapeStartY, hit.px(), hit.py());
+                            else applyRectPreview(strokeFace, shapeStartX, shapeStartY, hit.px(), hit.py());
+                        }
+                    } else if (hit.face() == strokeFace) {
+                        paintInterpolatedStroke(hit.face(), lastPaintX, lastPaintY, hit.px(), hit.py());
+                        lastPaintX = hit.px();
+                        lastPaintY = hit.py();
+                    } else if (prepareFaceForEdit(hit.face())) {
+                        pushUndoSnapshot(hit.face());
+                        strokeFace = hit.face();
+                        lastPaintX = hit.px();
+                        lastPaintY = hit.py();
+                        applyToolAt(hit.face(), hit.px(), hit.py());
+                    }
+                }
+                return true;
+            }
+        } else if (paintingStroke && button == 0) {
+            int[] p2 = pick2DPixel(toLocalX(screenMx), toLocalY(screenMy));
+            if (p2 != null && strokeFace != null) {
+                if (tool == Tool.LINE) {
+                    if (p2[0] != shapeHoverX || p2[1] != shapeHoverY) {
+                        shapeHoverX = p2[0];
+                        shapeHoverY = p2[1];
+                        applyLinePreview(strokeFace, shapeStartX, shapeStartY, p2[0], p2[1]);
+                    }
+                } else if (tool == Tool.RECT) {
+                    if (p2[0] != shapeHoverX || p2[1] != shapeHoverY) {
+                        shapeHoverX = p2[0];
+                        shapeHoverY = p2[1];
+                        applyRectPreview(strokeFace, shapeStartX, shapeStartY, p2[0], p2[1]);
+                    }
+                } else {
+                    paintInterpolatedStroke(strokeFace, lastPaintX, lastPaintY, p2[0], p2[1]);
+                    lastPaintX = p2[0];
+                    lastPaintY = p2[1];
+                }
+            }
+            return true;
+        }
+        return super.mouseDragged(toLocalX(screenMx), toLocalY(screenMy), button, dx / uiScale, dy / uiScale);
+    }
+
+    @Override
+    public boolean mouseReleased(double screenMx, double screenMy, int button) {
+        if (genieEffect.isAnimating()) return true;
+        if (sharePopup != null) return true;
+        if (cropOverlay != null) return cropOverlay.mouseReleased();
+        if (colorPicker != null) return colorPicker.mouseReleased();
+        paintingStroke = false;
+        orbiting3D = false;
+        panning3D = false;
+        strokeFace = null;
+        shapeBaseSnapshot = null;
+        return super.mouseReleased(toLocalX(screenMx), toLocalY(screenMy), button);
+    }
+
+    @Override
+    public boolean mouseScrolled(double screenMx, double screenMy, double scrollX, double scrollY) {
+        if (genieEffect.isAnimating()) return true;
+        if (sharePopup != null) return sharePopup.mouseScrolled(scrollY);
+        if (cropOverlay != null) return cropOverlay.mouseScrolled(scrollY);
+        if (texturePicker != null) return texturePicker.mouseScrolled(scrollY);
+
+        double mx = toLocalX(screenMx);
+        double my = toLocalY(screenMy);
+        if (!view2DMode && isInViewportLocal(mx, my)) {
+            viewport3D.zoom(scrollY);
+            return true;
+        }
+        int rx = 316, ry = 58, rw = WIN_W - 324;
+        if (hit(mx, my, rx, ry, rw, 176)) {
+            var client = HexieBridges.Client.freePaintClient();
+            int total = client != null ? client.savedPresets().size() : 0;
+            int maxScroll = Math.max(0, total - 6);
+            presetScroll = Math.clamp(presetScroll + (scrollY < 0 ? 1 : -1), 0, maxScroll);
+            return true;
+        }
+        return super.mouseScrolled(mx, my, scrollX, scrollY);
+    }
+
+    @Override
+    public boolean charTyped(char codePoint, int modifiers) {
+        if (genieEffect.isAnimating()) return true;
+        if (sharePopup != null) return sharePopup.charTyped(codePoint);
+        if (texturePicker != null) return texturePicker.charTyped(codePoint);
+        return super.charTyped(codePoint, modifiers);
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (genieEffect.isAnimating()) {
+            if (keyCode == 256) onClose();
+            return true;
+        }
+        if (sharePopup != null) return sharePopup.keyPressed(keyCode);
+        if (cropOverlay != null) return cropOverlay.keyPressed(keyCode);
+        if (texturePicker != null) return texturePicker.keyPressed(keyCode);
+        if (colorPicker != null) {
+            if (keyCode == 256) { colorPicker.cancelAndClose(); return true; }
+            return true;
+        }
+        if (hasControlDown()) {
+            if (keyCode == 90) { undo(); return true; }
+            if (keyCode == 89) { redo(); return true; }
+        }
+        if (presetNameBox == null || !presetNameBox.isFocused()) {
+            if (keyCode >= 49 && keyCode <= 54) {
+                PaintFace f = PaintFace.values()[keyCode - 49];
+                activeFace = f;
+                if (!view2DMode) viewport3D.snapToFace(f);
+                return true;
+            }
+            if (keyCode == 82) { viewport3D.snapIsoReset(); return true; }
+            if (keyCode == 71) { showGrid = !showGrid; return true; }
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
+
+    private static boolean hit(double mx, double my, int bx, int by, int bw, int bh) {
+        return mx >= bx && mx < bx + bw && my >= by && my < by + bh;
+    }
+}

@@ -176,12 +176,17 @@ final class BakedModelMeshCompiler {
     }
 
     static CompiledMesh compileBlockStateModel(BakedModel model, BlockState state) {
+        return compileBlockStateModel(model, state, ModelData.EMPTY);
+    }
+
+    static CompiledMesh compileBlockStateModel(BakedModel model, BlockState state, ModelData modelData) {
         if (model == null || state == null) return CompiledMesh.EMPTY;
+        ModelData data = modelData != null ? modelData : ModelData.EMPTY;
         var rand = RandomSource.create(42L);
         var tris = new ArrayList<CompiledMesh.Tri>(64);
         int faceId = 0;
 
-        for (RenderType layer : model.getRenderTypes(state, rand, ModelData.EMPTY)) {
+        for (RenderType layer : model.getRenderTypes(state, rand, data)) {
             String mat = materialForRenderType(layer);
             boolean translucent = mat.endsWith(":translucent");
             // Never chop high-poly visual meshes on CPU: StandardGeometry and GpuShadowMap both evaluate
@@ -189,7 +194,7 @@ final class BakedModelMeshCompiler {
             for (int side = -1; side < 6; side++) {
                 rand.setSeed(42L);
                 Direction dir = side < 0 ? null : Direction.values()[side];
-                for (BakedQuad q : model.getQuads(state, dir, rand, ModelData.EMPTY, layer)) {
+                for (BakedQuad q : model.getQuads(state, dir, rand, data, layer)) {
                     faceId = unpackQuad(q, 0.0, 0.0, 0.0, mat, translucent, 0, faceId, tris);
                 }
             }
@@ -208,6 +213,18 @@ final class BakedModelMeshCompiler {
         for (BlockPos bp : positions) {
             var state = level.getBlockState(bp);
             if (state.isAir()) continue;
+            // FreePaint resolution runs FIRST as standard block geometry so stickers project/cut onto it seamlessly!
+            if (FreePaintGroups.isFreePaintBlock(state)) {
+                var be = level.getBlockEntity(bp);
+                var cfg = (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view)
+                        ? view.config()
+                        : willow.train.hexie.core.paint.FreePaintConfig.DEFAULT;
+                CompiledMesh fpMesh = FreePaintGroups.compileSinglePanel(bp, FreePaintGroups.facingOf(state), cfg);
+                for (var t : fpMesh.triangles()) {
+                    tris.add(new CompiledMesh.Tri(faceId++, t.a(), t.b(), t.c(), t.materialId(), t.argb(), t.translucent()));
+                }
+                continue;
+            }
             var model = dispatcher.getBlockModel(state);
             // Iterate all render types so both vanilla JSON and NeoForge CompositeModel/OBJ (CRH1/CRH2) emit quads.
             var quads = new ArrayList<BakedQuad>();
@@ -267,6 +284,18 @@ final class BakedModelMeshCompiler {
         for (BlockPos bp : cutBlocks) {
             BlockState state = level.getBlockState(bp);
             if (state.isAir()) continue;
+            // FreePaint panels resolve BEFORE sticker window cuts as standard block geometry!
+            if (FreePaintGroups.isFreePaintBlock(state)) {
+                var be = level.getBlockEntity(bp);
+                var cfg = (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view)
+                        ? view.config()
+                        : willow.train.hexie.core.paint.FreePaintConfig.DEFAULT;
+                CompiledMesh fpMesh = FreePaintGroups.compileSinglePanel(bp, FreePaintGroups.facingOf(state), cfg);
+                for (var t : fpMesh.triangles()) {
+                    tris.add(new CompiledMesh.Tri(faceId++, t.a(), t.b(), t.c(), t.materialId(), t.argb(), t.translucent()));
+                }
+                continue;
+            }
             BakedModel model = dispatcher.getBlockModel(state);
             var renderTypes = model.getRenderTypes(state, rand, ModelData.EMPTY);
             var layers = new ArrayList<RenderType>(4);
@@ -334,6 +363,15 @@ final class BakedModelMeshCompiler {
             StructureBlockInfo info = blocks.get(bp);
             if (info == null || info.state() == null || info.state().isAir()) continue;
             BlockState state = info.state();
+            // FreePaint panels resolve BEFORE sticker decal projection as standard block geometry!
+            if (FreePaintGroups.isFreePaintBlock(state)) {
+                var cfg = willow.train.hexie.core.paint.FreePaintConfig.readNbt(info.nbt());
+                CompiledMesh fpMesh = FreePaintGroups.compileSinglePanel(bp, FreePaintGroups.facingOf(state), cfg);
+                for (var t : fpMesh.triangles()) {
+                    tris.add(new CompiledMesh.Tri(faceId++, t.a(), t.b(), t.c(), t.materialId(), t.argb(), t.translucent()));
+                }
+                continue;
+            }
             CompiledMesh shell = HexieRendererAdapter.compiledShellModel(state);
             if (shell != null && !shell.isEmpty()) {
                 double ox = bp.getX(), oy = bp.getY(), oz = bp.getZ();
@@ -395,6 +433,15 @@ final class BakedModelMeshCompiler {
             StructureBlockInfo info = blocks.get(bp);
             if (info == null || info.state() == null || info.state().isAir()) continue;
             BlockState state = info.state();
+            // FreePaint panels resolve BEFORE sticker window cuts as standard block geometry!
+            if (FreePaintGroups.isFreePaintBlock(state)) {
+                var cfg = willow.train.hexie.core.paint.FreePaintConfig.readNbt(info.nbt());
+                CompiledMesh fpMesh = FreePaintGroups.compileSinglePanel(bp, FreePaintGroups.facingOf(state), cfg);
+                for (var t : fpMesh.triangles()) {
+                    tris.add(new CompiledMesh.Tri(faceId++, t.a(), t.b(), t.c(), t.materialId(), t.argb(), t.translucent()));
+                }
+                continue;
+            }
             BakedModel model = dispatcher.getBlockModel(state);
             var renderTypes = model.getRenderTypes(state, rand, ModelData.EMPTY);
             var layers = new ArrayList<RenderType>(4);

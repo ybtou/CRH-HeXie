@@ -76,14 +76,34 @@ final class CreateContraptionGroups {
         final List<String> geomIds = new ArrayList<>(2);
         final List<StructureRevision> revisions = new ArrayList<>(2);
         final List<Pose> localPoses = new ArrayList<>(2);
+        long registeredClearGen = Long.MIN_VALUE;
+        boolean emittedOnce;
+        CustomRenderedDoorEntityView cachedDoor;
+        int cachedClientStructVer = Integer.MIN_VALUE;
+        GroupPose[] cachedPoses;
 
         ContraptionDoorChild(BlockPos pos) {
             this.pos = pos;
         }
     }
 
+    private static final class SharedRigidEntry {
+        final CompiledMesh mesh;
+        int refCount;
+
+        SharedRigidEntry(CompiledMesh mesh) {
+            this.mesh = mesh;
+        }
+    }
+
+    private static final Map<String, SharedRigidEntry> SHARED_RIGID_MESHES = new HashMap<>();
+
     private static final class ContraptionEntry {
         long carriageGroupId;
+        long registeredClearGen = Long.MIN_VALUE;
+        boolean emittedOnce;
+        int missingFrames;
+        Pose lastLivePose;
         String carriageGeomId;
         CompiledMesh carriageMesh;
         StructureRevision carriageRevision;
@@ -94,20 +114,29 @@ final class CreateContraptionGroups {
         List<CompiledMesh> baseRigidMeshes = List.of();
         CompiledMesh boardMesh = CompiledMesh.EMPTY;
         CompiledMesh fpMesh = CompiledMesh.EMPTY;
+        CompiledMesh paintMesh = CompiledMesh.EMPTY;
 
         List<BlockPos> boardPositions = List.of();
+        Set<BlockPos> boardPosSet = Set.of();
         List<BlockPos> fpPositions = List.of();
+        Set<BlockPos> fpPosSet = Set.of();
+        List<BlockPos> paintPositions = List.of();
+        Set<BlockPos> paintPosSet = Set.of();
+        Set<BlockPos> headBolsterPosSet = Set.of();
+        Object cachedRenderLevel;
         final Map<BlockPos, ContraptionDoorChild> doorChildren = new LinkedHashMap<>();
         boolean doorsScanned;
 
         long boardSig = Long.MIN_VALUE;
         long fpSig = Long.MIN_VALUE;
+        long paintSig = Long.MIN_VALUE;
         long lastDynamicCheckTick = Long.MIN_VALUE;
         long contentSig = Long.MIN_VALUE;
         boolean decalsReady = true;
     }
 
     private static final Map<Contraption, ContraptionEntry> ACTIVE = new IdentityHashMap<>();
+    private static final Map<Object, ContraptionEntry> ACTIVE_BY_RENDER_LEVEL = new IdentityHashMap<>();
 
     private CreateContraptionGroups() {}
 
@@ -210,6 +239,7 @@ final class CreateContraptionGroups {
         if (info == null || info.state() == null || info.state().isAir()) return null;
         BlockState state = info.state();
         if (HexieRendererAdapter.isShellBlock(state.getBlock())) return null;
+        if (FreePaintGroups.isFreePaintBlock(state)) return raw.immutable();
         if (state.getRenderShape() != RenderShape.INVISIBLE) return raw.immutable();
         for (var sb : shellBounds) {
             if (sb.coversCell(raw)) return null;
@@ -226,59 +256,116 @@ final class CreateContraptionGroups {
         return null;
     }
 
-    static boolean isFreePlaceManaged(HexieRenderEngine engine, BlockEntity be) {
-        if (engine == null || be == null || ACTIVE.isEmpty()) return false;
-        var snap = engine.snapshot();
-        if (snap == null) return false;
+    static boolean isFreePaintManaged(HexieRenderEngine engine, BlockEntity be) {
+        if (engine == null || be == null || ACTIVE.isEmpty() || engine.snapshot() == null) return false;
+        long clearGen = engine.clearGeneration();
         BlockPos pos = be.getBlockPos();
         var level = be.getLevel();
+        if (level != null) {
+            ContraptionEntry fast = ACTIVE_BY_RENDER_LEVEL.get(level);
+            if (fast != null) {
+                return fast.emittedOnce && fast.registeredClearGen == clearGen && fast.paintPosSet.contains(pos);
+            }
+        }
         for (var e : ACTIVE.entrySet()) {
             ContraptionEntry entry = e.getValue();
-            if (entry.carriageGroupId == 0L || entry.carriageRevision == null || entry.fpPositions.isEmpty()) continue;
-            if (!entry.fpPositions.contains(pos)) continue;
+            if (!entry.emittedOnce || entry.registeredClearGen != clearGen || entry.paintPosSet.isEmpty()) continue;
+            if (!entry.paintPosSet.contains(pos)) continue;
             var client = e.getKey().getOrCreateClientContraptionLazy();
             if (client != null && (client.getBlockEntity(pos) == be || (level != null && client.getRenderLevel() == level))) {
-                return snap.sections().containsKey(entry.carriageGroupId)
-                        && snap.world().containsKey(entry.carriageGroupId);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isFreePlaceManaged(HexieRenderEngine engine, BlockEntity be) {
+        if (engine == null || be == null || ACTIVE.isEmpty() || engine.snapshot() == null) return false;
+        long clearGen = engine.clearGeneration();
+        BlockPos pos = be.getBlockPos();
+        var level = be.getLevel();
+        if (level != null) {
+            ContraptionEntry fast = ACTIVE_BY_RENDER_LEVEL.get(level);
+            if (fast != null) {
+                return fast.emittedOnce && fast.registeredClearGen == clearGen && fast.fpPosSet.contains(pos);
+            }
+        }
+        for (var e : ACTIVE.entrySet()) {
+            ContraptionEntry entry = e.getValue();
+            if (!entry.emittedOnce || entry.registeredClearGen != clearGen || entry.fpPosSet.isEmpty()) continue;
+            if (!entry.fpPosSet.contains(pos)) continue;
+            var client = e.getKey().getOrCreateClientContraptionLazy();
+            if (client != null && (client.getBlockEntity(pos) == be || (level != null && client.getRenderLevel() == level))) {
+                return true;
             }
         }
         return false;
     }
 
     static boolean isBoardManaged(HexieRenderEngine engine, BlockEntity be) {
-        if (engine == null || be == null || ACTIVE.isEmpty()) return false;
-        var snap = engine.snapshot();
-        if (snap == null) return false;
+        if (engine == null || be == null || ACTIVE.isEmpty() || engine.snapshot() == null) return false;
+        long clearGen = engine.clearGeneration();
         BlockPos pos = be.getBlockPos();
         var level = be.getLevel();
+        if (level != null) {
+            ContraptionEntry fast = ACTIVE_BY_RENDER_LEVEL.get(level);
+            if (fast != null) {
+                return fast.emittedOnce && fast.registeredClearGen == clearGen && fast.boardPosSet.contains(pos);
+            }
+        }
         for (var e : ACTIVE.entrySet()) {
             ContraptionEntry entry = e.getValue();
-            if (entry.carriageGroupId == 0L || entry.carriageRevision == null || entry.boardPositions.isEmpty()) continue;
-            if (!entry.boardPositions.contains(pos)) continue;
+            if (!entry.emittedOnce || entry.registeredClearGen != clearGen || entry.boardPosSet.isEmpty()) continue;
+            if (!entry.boardPosSet.contains(pos)) continue;
             var client = e.getKey().getOrCreateClientContraptionLazy();
             if (client != null && (client.getBlockEntity(pos) == be || (level != null && client.getRenderLevel() == level))) {
-                return snap.sections().containsKey(entry.carriageGroupId)
-                        && snap.world().containsKey(entry.carriageGroupId);
+                return true;
             }
         }
         return false;
     }
 
     static boolean isDoorManaged(HexieRenderEngine engine, BlockEntity be) {
-        if (engine == null || be == null || ACTIVE.isEmpty()) return false;
-        var snap = engine.snapshot();
-        if (snap == null) return false;
+        if (engine == null || be == null || ACTIVE.isEmpty() || engine.snapshot() == null) return false;
+        long clearGen = engine.clearGeneration();
         BlockPos pos = be.getBlockPos();
         var level = be.getLevel();
+        if (level != null) {
+            ContraptionEntry fast = ACTIVE_BY_RENDER_LEVEL.get(level);
+            if (fast != null) {
+                ContraptionDoorChild child = fast.doorChildren.get(pos);
+                return child != null && child.emittedOnce && child.registeredClearGen == clearGen && !child.groupIds.isEmpty();
+            }
+        }
         for (var e : ACTIVE.entrySet()) {
             ContraptionEntry entry = e.getValue();
             ContraptionDoorChild child = entry.doorChildren.get(pos);
-            if (child == null || child.groupIds.isEmpty()) continue;
+            if (child == null || !child.emittedOnce || child.registeredClearGen != clearGen || child.groupIds.isEmpty()) continue;
             var client = e.getKey().getOrCreateClientContraptionLazy();
             if (client != null && (client.getBlockEntity(pos) == be || (level != null && client.getRenderLevel() == level))) {
-                for (long gid : child.groupIds) {
-                    if (!snap.sections().containsKey(gid) || !snap.world().containsKey(gid)) return false;
-                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isHeadBolsterManaged(HexieRenderEngine engine, BlockEntity be) {
+        if (engine == null || be == null || ACTIVE.isEmpty() || engine.snapshot() == null) return false;
+        long clearGen = engine.clearGeneration();
+        BlockPos pos = be.getBlockPos();
+        var level = be.getLevel();
+        if (level != null) {
+            ContraptionEntry fast = ACTIVE_BY_RENDER_LEVEL.get(level);
+            if (fast != null) {
+                return fast.emittedOnce && fast.registeredClearGen == clearGen && fast.headBolsterPosSet.contains(pos);
+            }
+        }
+        for (var e : ACTIVE.entrySet()) {
+            ContraptionEntry entry = e.getValue();
+            if (!entry.emittedOnce || entry.registeredClearGen != clearGen || entry.headBolsterPosSet.isEmpty()) continue;
+            if (!entry.headBolsterPosSet.contains(pos)) continue;
+            var client = e.getKey().getOrCreateClientContraptionLazy();
+            if (client != null && (client.getBlockEntity(pos) == be || (level != null && client.getRenderLevel() == level))) {
                 return true;
             }
         }
@@ -289,6 +376,7 @@ final class CreateContraptionGroups {
                                  float partialTick, List<GroupPose> poses) {
         if (level == null || engine == null) return;
         var seen = Collections.newSetFromMap(new IdentityHashMap<Contraption, Boolean>());
+        var carriageGroupIds = new IdentityHashMap<com.simibubi.create.content.trains.entity.CarriageContraptionEntity, Long>();
         long nowTick = level.getGameTime();
 
         for (Entity entity : level.entitiesForRendering()) {
@@ -310,9 +398,10 @@ final class CreateContraptionGroups {
                 var shells = collectShellOwnerBounds(blocks);
                 var boardPosList = scanBoardPositions(blocks);
                 var fpPosList = scanFreePlacePositions(blocks);
+                var paintPosList = scanFreePaintPositions(blocks);
                 var doorPosList = scanDoorPositions(contraption, blocks);
                 if (shells.isEmpty() && stickers.isEmpty() && boardPosList.isEmpty()
-                        && fpPosList.isEmpty() && doorPosList.isEmpty()) {
+                        && fpPosList.isEmpty() && paintPosList.isEmpty() && doorPosList.isEmpty()) {
                     if (entry != null) {
                         evictEntry(engine, entry);
                         ACTIVE.remove(contraption);
@@ -327,11 +416,17 @@ final class CreateContraptionGroups {
                     entry.carriageGroupId = NEXT_CARRIAGE_ID.getAndIncrement();
                 }
                 entry.boardPositions = boardPosList;
+                entry.boardPosSet = boardPosList.isEmpty() ? Set.of() : new HashSet<>(boardPosList);
                 entry.fpPositions = fpPosList;
+                entry.fpPosSet = fpPosList.isEmpty() ? Set.of() : new HashSet<>(fpPosList);
+                entry.paintPositions = paintPosList;
+                entry.paintPosSet = paintPosList.isEmpty() ? Set.of() : new HashSet<>(paintPosList);
                 syncDoorPosList(engine, entry, doorPosList);
                 entry.doorsScanned = true;
 
-                entry.baseRigidMeshes = buildBaseRigidMeshes(engine, blocks, shells, stickers, entry);
+                // FreePaint panels resolve BEFORE sticker window cuts & decal projection
+                entry.paintMesh = computeFreePaintMesh(contraption, blocks, stickers, entry);
+                entry.baseRigidMeshes = buildBaseRigidMeshes(engine, contraption, blocks, shells, stickers, entry);
                 entry.boardMesh = computeBoardMesh(engine, contraption, blocks, entry);
                 entry.fpMesh = computeFreePlaceMesh(contraption, blocks, entry);
                 publishUnifiedCarriageRigidGroup(engine, contraption, entry);
@@ -344,8 +439,9 @@ final class CreateContraptionGroups {
                     syncDoorPosList(engine, entry, doorPosList);
                     entry.doorsScanned = true;
                 }
-                if ((!entry.boardPositions.isEmpty() || !entry.fpPositions.isEmpty())
-                        && (entry.lastDynamicCheckTick != nowTick || entry.boardSig == Long.MIN_VALUE || entry.fpSig == Long.MIN_VALUE)) {
+                if ((!entry.boardPositions.isEmpty() || !entry.fpPositions.isEmpty() || !entry.paintPositions.isEmpty())
+                        && (entry.lastDynamicCheckTick != nowTick || entry.boardSig == Long.MIN_VALUE
+                        || entry.fpSig == Long.MIN_VALUE || entry.paintSig == Long.MIN_VALUE)) {
                     entry.lastDynamicCheckTick = nowTick;
                     boolean rigidDirty = false;
                     if (!entry.boardPositions.isEmpty()) {
@@ -364,6 +460,19 @@ final class CreateContraptionGroups {
                             rigidDirty = true;
                         }
                     }
+                    if (!entry.paintPositions.isEmpty()) {
+                        long prevSig = entry.paintSig;
+                        CompiledMesh nextPaint = computeFreePaintMesh(contraption, blocks, stickers, entry);
+                        if (entry.paintSig != prevSig) {
+                            entry.paintMesh = nextPaint;
+                            // Re-project decals / re-cut windows if any stickers touch FreePaint panels
+                            if (!stickers.isEmpty()) {
+                                var shells = collectShellOwnerBounds(blocks);
+                                entry.baseRigidMeshes = buildBaseRigidMeshes(engine, contraption, blocks, shells, stickers, entry);
+                            }
+                            rigidDirty = true;
+                        }
+                    }
                     if (rigidDirty) {
                         publishUnifiedCarriageRigidGroup(engine, contraption, entry);
                     }
@@ -374,12 +483,25 @@ final class CreateContraptionGroups {
             boolean hasDoors = !entry.doorChildren.isEmpty();
             if (!hasRigid && !hasDoors) continue;
             if (!seen.add(contraption)) continue;
+            if (entry.cachedRenderLevel == null) {
+                var cc = contraption.getOrCreateClientContraptionLazy();
+                if (cc != null && cc.getRenderLevel() != null) {
+                    entry.cachedRenderLevel = cc.getRenderLevel();
+                    ACTIVE_BY_RENDER_LEVEL.put(entry.cachedRenderLevel, entry);
+                }
+            }
 
             ensureRegistered(engine, entry);
 
             // 1. Emit ONE root GroupPose for the entire carriage
             Pose livePose = computeLivePose(ace, partialTick);
+            entry.missingFrames = 0;
+            entry.lastLivePose = livePose;
             poses.add(new GroupPose(entry.carriageGroupId, GroupPose.ROOT, livePose, Optional.empty()));
+            entry.emittedOnce = true;
+            if (ace instanceof com.simibubi.create.content.trains.entity.CarriageContraptionEntity cce) {
+                carriageGroupIds.put(cce, entry.carriageGroupId);
+            }
 
             // 2. Emit hierarchical child GroupPoses (attachParentId = entry.carriageGroupId) for every carriage door!
             if (hasDoors) {
@@ -387,13 +509,29 @@ final class CreateContraptionGroups {
             }
         }
 
-        // Evict groups for removed/unloaded contraptions
+        // 3. Collect all assembled train bogeys (Create + Snapshot/Simurail) into HeXieRenderer!
+        BogeyGroups.collectContraptionBogeys(level, engine, partialTick, poses, carriageGroupIds);
+
+        // Evict groups for removed/unloaded contraptions (with a 3-frame grace window for fast-moving entities
+        // crossing chunk-section tracking boundaries so carriage shells & doors never blink for 1 frame!)
         if (!ACTIVE.isEmpty()) {
             var it = ACTIVE.entrySet().iterator();
             while (it.hasNext()) {
                 var e = it.next();
                 if (!seen.contains(e.getKey())) {
-                    evictEntry(engine, e.getValue());
+                    Contraption c = e.getKey();
+                    ContraptionEntry entry = e.getValue();
+                    boolean entityAlive = c.entity != null && c.entity.isAlive() && !c.entity.isRemoved();
+                    if (entityAlive && entry.lastLivePose != null && ++entry.missingFrames <= 3) {
+                        poses.add(new GroupPose(entry.carriageGroupId, GroupPose.ROOT, entry.lastLivePose, Optional.empty()));
+                        for (var child : entry.doorChildren.values()) {
+                            if (child.cachedPoses != null) {
+                                for (GroupPose gp : child.cachedPoses) poses.add(gp);
+                            }
+                        }
+                        continue;
+                    }
+                    evictEntry(engine, entry);
                     it.remove();
                 }
             }
@@ -441,15 +579,23 @@ final class CreateContraptionGroups {
                                                 ContraptionEntry entry, float partialTick, List<GroupPose> poses) {
         var client = contraption.getOrCreateClientContraptionLazy();
         if (client == null) return;
+        long clearGen = engine.clearGeneration();
+        int clientStructVer = client.structureVersion();
         UUID carriageId = contraption.entity != null
                 ? contraption.entity.getUUID()
                 : new UUID(0L, System.identityHashCode(contraption));
-        var hostId = new SurfaceHostId.Carriage(carriageId, new Cell(0, 0, 0));
+        SurfaceHostId.Carriage hostId = null;
 
         for (var child : entry.doorChildren.values()) {
-            BlockEntity be = client.getBlockEntity(child.pos);
-            if (!(be instanceof CustomRenderedDoorEntityView door)) continue;
-            BlockState state = be.getBlockState();
+            CustomRenderedDoorEntityView door = child.cachedDoor;
+            if (door == null || child.cachedClientStructVer != clientStructVer || door.asBlockEntity().isRemoved()) {
+                BlockEntity be = client.getBlockEntity(child.pos);
+                door = (be instanceof CustomRenderedDoorEntityView d) ? d : null;
+                child.cachedDoor = door;
+                child.cachedClientStructVer = clientStructVer;
+            }
+            if (door == null) continue;
+            BlockState state = door.asBlockEntity().getBlockState();
             if (!door.isLowerSide(state)) continue;
 
             float progress = door.crh2Progress(partialTick);
@@ -460,6 +606,10 @@ final class CreateContraptionGroups {
                     || child.lastFramed != framed
                     || child.lastReversed != reversed
                     || Math.abs(child.lastProgress - progress) > 1e-4f;
+            if (!changed && child.cachedPoses != null && child.registeredClearGen == clearGen) {
+                for (GroupPose gp : child.cachedPoses) poses.add(gp);
+                continue;
+            }
             if (changed) {
                 var bundles = DoorGroups.evaluateBundles(door, progress, child.pos);
                 boolean sameStructure = child.groupIds.size() == bundles.size();
@@ -478,6 +628,7 @@ final class CreateContraptionGroups {
                     }
                 } else {
                     evictDoorChild(engine, child);
+                    if (hostId == null) hostId = new SurfaceHostId.Carriage(carriageId, new Cell(0, 0, 0));
                     for (var b : bundles) {
                         long gid = NEXT_DOOR_ID.getAndIncrement();
                         engine.registerCompiledModel(b.geomId(), b.mesh());
@@ -492,24 +643,88 @@ final class CreateContraptionGroups {
                         child.revisions.add(rev);
                         child.localPoses.add(b.localPose());
                     }
+                    child.registeredClearGen = clearGen;
                 }
                 child.lastState = state;
                 child.lastFramed = framed;
                 child.lastReversed = reversed;
                 child.lastProgress = progress;
             }
-            for (int i = 0, sz = child.groupIds.size(); i < sz; i++) {
-                long gid = child.groupIds.get(i);
-                if (!engine.hasGroup(gid)) {
-                    String geomId = child.geomIds.get(i);
-                    CompiledMesh cm = DoorGroups.cachedBundleMesh(geomId);
-                    if (cm != null) engine.registerCompiledModel(geomId, cm);
-                    engine.structure(child.revisions.get(i));
+            if (child.registeredClearGen != clearGen) {
+                for (int i = 0, sz = child.groupIds.size(); i < sz; i++) {
+                    long gid = child.groupIds.get(i);
+                    if (!engine.hasGroup(gid)) {
+                        String geomId = child.geomIds.get(i);
+                        CompiledMesh cm = DoorGroups.cachedBundleMesh(geomId);
+                        if (cm != null) engine.registerCompiledModel(geomId, cm);
+                        engine.structure(child.revisions.get(i));
+                    }
                 }
+                child.registeredClearGen = clearGen;
+            }
+            int sz = child.groupIds.size();
+            GroupPose[] out = (child.cachedPoses != null && child.cachedPoses.length == sz)
+                    ? child.cachedPoses : new GroupPose[sz];
+            for (int i = 0; i < sz; i++) {
                 // True hierarchical child attachment to the carriage root group!
-                poses.add(new GroupPose(gid, entry.carriageGroupId, child.localPoses.get(i), Optional.empty()));
+                GroupPose gp = new GroupPose(child.groupIds.get(i), entry.carriageGroupId, child.localPoses.get(i), Optional.empty());
+                out[i] = gp;
+                poses.add(gp);
+            }
+            child.cachedPoses = out;
+            child.emittedOnce = true;
+        }
+    }
+
+    private static List<BlockPos> scanFreePaintPositions(Map<BlockPos, StructureBlockInfo> blocks) {
+        List<BlockPos> out = null;
+        for (var info : blocks.values()) {
+            BlockState st = info.state();
+            if (st == null || st.isAir()) continue;
+            if (FreePaintGroups.isFreePaintBlock(st)) {
+                if (out == null) out = new ArrayList<>(8);
+                out.add(info.pos().immutable());
             }
         }
+        if (out == null) return List.of();
+        out.sort(Comparator.comparingLong(BlockPos::asLong));
+        return List.copyOf(out);
+    }
+
+    private static CompiledMesh computeFreePaintMesh(Contraption contraption,
+                                                     Map<BlockPos, StructureBlockInfo> blocks,
+                                                     List<StickerEntry> stickers,
+                                                     ContraptionEntry entry) {
+        if (entry.paintPositions.isEmpty()) {
+            entry.paintSig = 0L;
+            return CompiledMesh.EMPTY;
+        }
+        // Skip any FreePaint blocks already compiled into a window-cut cluster so they aren't double-rendered
+        Set<BlockPos> cutSet = stickers.isEmpty() ? Set.of() : computeCutNonShellBlocks(blocks, stickers);
+        var client = contraption.getOrCreateClientContraptionLazy();
+        var items = new ArrayList<FreePaintGroups.Placement>(entry.paintPositions.size());
+        for (BlockPos bp : entry.paintPositions) {
+            if (cutSet.contains(bp)) continue;
+            StructureBlockInfo info = blocks.get(bp);
+            if (info == null || info.state() == null || info.state().isAir()) continue;
+            BlockEntity be = client != null ? client.getBlockEntity(bp) : null;
+            var cfg = (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view)
+                    ? view.config()
+                    : willow.train.hexie.core.paint.FreePaintConfig.readNbt(info.nbt());
+            items.add(new FreePaintGroups.Placement(bp, FreePaintGroups.facingOf(info.state()), cfg));
+        }
+        if (items.isEmpty()) {
+            entry.paintSig = 0L;
+            return CompiledMesh.EMPTY;
+        }
+        var fpc = HexieBridges.Client.freePaintClient();
+        long cacheRev = fpc != null ? fpc.textureCacheRevision() : 0L;
+        long sig = FreePaintGroups.computeSignature(items) * 31L + cacheRev;
+        if (entry.paintSig == sig && entry.paintMesh != null) {
+            return entry.paintMesh;
+        }
+        entry.paintSig = sig;
+        return FreePaintGroups.buildMesh(items);
     }
 
     private static List<BlockPos> scanFreePlacePositions(Map<BlockPos, StructureBlockInfo> blocks) {
@@ -615,8 +830,9 @@ final class CreateContraptionGroups {
         return h;
     }
 
-    /** Builds the carriage's base rigid components (StaticShells + cut blocks + decals) ready for single-group merge. */
+    /** Builds the carriage's base rigid components (StaticShells + cut blocks + decals + head bolsters) ready for single-group merge. */
     private static List<CompiledMesh> buildBaseRigidMeshes(HexieRenderEngine engine,
+                                                           Contraption contraption,
                                                            Map<BlockPos, StructureBlockInfo> blocks,
                                                            List<ShellOwnerBounds> shells,
                                                            List<StickerEntry> stickers,
@@ -743,6 +959,30 @@ final class CreateContraptionGroups {
             entry.decalsReady = true;
         }
 
+        // 4. Static head-bogey bolsters (eliminates per-frame CPU BlockRenderDispatcher.renderSingleBlock in HeadBogeyRenderer!)
+        var client = contraption != null ? contraption.getOrCreateClientContraptionLazy() : null;
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        Set<BlockPos> headBolsters = null;
+        if (client != null && mc != null && mc.getBlockRenderer() != null) {
+            for (var info : blocks.values()) {
+                BlockEntity be = client.getBlockEntity(info.pos());
+                if (!(be instanceof willow.train.hexie.bridge.world.BlockEntityViews.CRH2HeadEntityView head)) continue;
+                var bogey = willow.train.hexie.render.bogey.BogeyRenderData.head(head);
+                if (bogey == null) continue;
+                var modelData = willow.train.hexie.render.bogey.BogeyTopModel.withBogeyData(
+                        net.neoforged.neoforge.client.model.data.ModelData.EMPTY, bogey.state(), bogey.data(), true);
+                var model = mc.getBlockRenderer().getBlockModel(bogey.state());
+                CompiledMesh bolster = BakedModelMeshCompiler.compileBlockStateModel(model, bogey.state(), modelData);
+                if (!bolster.isEmpty()) {
+                    BlockPos bp = bogey.position();
+                    parts.add(bolster.transform(new Pose(new Vec(bp.getX(), bp.getY(), bp.getZ()), 0, 0, 0, 1)));
+                    if (headBolsters == null) headBolsters = new HashSet<>(2);
+                    headBolsters.add(info.pos().immutable());
+                }
+            }
+        }
+        entry.headBolsterPosSet = headBolsters == null ? Set.of() : headBolsters;
+
         return parts;
     }
 
@@ -772,7 +1012,8 @@ final class CreateContraptionGroups {
      * plus a single compact merged ModelRef for any cut blocks / boards / decals / free-place extras. */
     private static void publishUnifiedCarriageRigidGroup(HexieRenderEngine engine, Contraption contraption,
                                                          ContraptionEntry entry) {
-        var allParts = new ArrayList<CompiledMesh>(entry.baseRigidMeshes.size() + 2);
+        var allParts = new ArrayList<CompiledMesh>(entry.baseRigidMeshes.size() + 3);
+        if (entry.paintMesh != null && !entry.paintMesh.isEmpty()) allParts.add(entry.paintMesh);
         allParts.addAll(entry.baseRigidMeshes);
         if (entry.boardMesh != null && !entry.boardMesh.isEmpty()) allParts.add(entry.boardMesh);
         if (entry.fpMesh != null && !entry.fpMesh.isEmpty()) allParts.add(entry.fpMesh);
@@ -796,13 +1037,29 @@ final class CreateContraptionGroups {
                 modelRefs.add(sr);
             }
         }
+        String prevGeomId = entry.carriageGeomId;
         String geomId = null;
+        CompiledMesh sharedMesh = null;
         if (hasExtras) {
-            geomId = "hexie:carriage_rigid_" + Long.toUnsignedString(gid, 16);
-            engine.registerCompiledModel(geomId, merged);
+            // Content-addressable cross-carriage deduplication: identical carriages on 8/16-car trains share
+            // ONE CompiledMesh, ONE GPU VBO/IBO slot, and ONE hardware-instanced MDI command across BOTH FULL & IRIS!
+            geomId = computeSharedRigidGeomId(merged);
+            SharedRigidEntry sre = SHARED_RIGID_MESHES.get(geomId);
+            if (sre == null) {
+                sre = new SharedRigidEntry(merged);
+                SHARED_RIGID_MESHES.put(geomId, sre);
+            }
+            if (!geomId.equals(prevGeomId)) {
+                sre.refCount++;
+                if (prevGeomId != null) {
+                    releaseSharedRigidMesh(engine, prevGeomId);
+                }
+            }
+            sharedMesh = sre.mesh;
+            engine.registerCompiledModel(geomId, sharedMesh);
             modelRefs.add(new ModelRef(geomId, "atlas:blocks", Pose.IDENTITY));
-        } else if (entry.carriageGeomId != null) {
-            engine.unregisterModel(entry.carriageGeomId);
+        } else if (prevGeomId != null) {
+            releaseSharedRigidMesh(engine, prevGeomId);
         }
         if (modelRefs.isEmpty()) {
             clearRigidMesh(engine, entry);
@@ -820,35 +1077,95 @@ final class CreateContraptionGroups {
         RenderBridge bridge = ClientRenderState.bridge();
         bridge.structure(rev);
         entry.carriageGeomId = geomId;
-        entry.carriageMesh = hasExtras ? merged : null;
+        entry.carriageMesh = sharedMesh;
         entry.carriageRevision = rev;
     }
 
-    private static void ensureRegistered(HexieRenderEngine engine, ContraptionEntry entry) {
-        if (entry.carriageGroupId != 0L && entry.carriageRevision != null && !engine.hasGroup(entry.carriageGroupId)) {
-            for (var sr : entry.sharedShellRefs) {
-                CompiledMesh cached = HexieRendererAdapter.compiledShellModelByKey(sr.geometryId());
-                if (cached != null && !cached.isEmpty()) {
-                    engine.registerCompiledModel(sr.geometryId(), cached);
-                }
-            }
-            if (entry.carriageGeomId != null && entry.carriageMesh != null) {
-                for (var sub : entry.carriageMesh.submeshes()) {
-                    if (sub.materialId().startsWith("decal:")) {
-                        LacqueredBoardGroups.rebindImageIfCached(engine, sub.materialId().substring("decal:".length()));
-                    }
-                }
-                engine.registerCompiledModel(entry.carriageGeomId, entry.carriageMesh);
-            }
-            engine.structure(entry.carriageRevision);
+    private static String computeSharedRigidGeomId(CompiledMesh mesh) {
+        long h1 = 0xCBF29CE484222325L;
+        long h2 = 0x9E3779B97F4A7C15L;
+        var subs = mesh.submeshes();
+        var tris = mesh.triangles();
+        h1 = (h1 ^ subs.size()) * 0x100000001B3L;
+        h2 = (h2 ^ tris.size()) * 0xBF58476D1CE4E5B9L;
+        for (int i = 0, sz = subs.size(); i < sz; i++) {
+            var s = subs.get(i);
+            h1 = (h1 ^ s.materialId().hashCode()) * 0x100000001B3L;
+            h1 = (h1 ^ s.argb()) * 0x100000001B3L;
+            h2 = (h2 ^ (((long) s.start() << 32) | (s.end() & 0xFFFFFFFFL))) * 0xBF58476D1CE4E5B9L;
+            h2 = (h2 ^ (s.translucent() ? 1L : 0L)) * 0x94D049BB133111EBL;
+        }
+        for (int i = 0, sz = tris.size(); i < sz; i++) {
+            var t = tris.get(i);
+            long k = mixVert(t.a());
+            k = k * 31L + mixVert(t.b());
+            k = k * 31L + mixVert(t.c());
+            k = k * 31L + t.argb();
+            h1 = (h1 ^ k) * 0x100000001B3L;
+            h2 = Long.rotateLeft(h2 ^ k, 17) * 0x94D049BB133111EBL;
+        }
+        return "hexie:carriage_rigid_" + Long.toUnsignedString(h1, 16) + "_" + Long.toUnsignedString(h2, 16);
+    }
+
+    private static long mixVert(CompiledMesh.Vertex v) {
+        long h = Math.round(v.pos().x() * 4096.0);
+        h = h * 31L + Math.round(v.pos().y() * 4096.0);
+        h = h * 31L + Math.round(v.pos().z() * 4096.0);
+        h = h * 31L + Math.round(v.u() * 16384.0);
+        h = h * 31L + Math.round(v.v() * 16384.0);
+        return h;
+    }
+
+    private static void releaseSharedRigidMesh(HexieRenderEngine engine, String geomId) {
+        if (geomId == null) return;
+        SharedRigidEntry sre = SHARED_RIGID_MESHES.get(geomId);
+        if (sre != null && --sre.refCount <= 0) {
+            SHARED_RIGID_MESHES.remove(geomId);
+            if (engine != null) engine.unregisterModel(geomId);
         }
     }
 
-    private static Pose computeLivePose(AbstractContraptionEntity ace, float partialTick) {
-        Vec3 o = toWorldInterpolated(ace, Vec3.ZERO, partialTick);
-        Vec3 bx = toWorldInterpolated(ace, new Vec3(1, 0, 0), partialTick).subtract(o);
-        Vec3 by = toWorldInterpolated(ace, new Vec3(0, 1, 0), partialTick).subtract(o);
-        Vec3 bz = toWorldInterpolated(ace, new Vec3(0, 0, 1), partialTick).subtract(o);
+    private static void ensureRegistered(HexieRenderEngine engine, ContraptionEntry entry) {
+        long clearGen = engine.clearGeneration();
+        if (entry.registeredClearGen == clearGen) return;
+        if (entry.carriageGroupId != 0L && entry.carriageRevision != null) {
+            if (!engine.hasGroup(entry.carriageGroupId)) {
+                for (var sr : entry.sharedShellRefs) {
+                    CompiledMesh cached = HexieRendererAdapter.compiledShellModelByKey(sr.geometryId());
+                    if (cached != null && !cached.isEmpty()) {
+                        engine.registerCompiledModel(sr.geometryId(), cached);
+                    }
+                }
+                if (entry.carriageGeomId != null && entry.carriageMesh != null) {
+                    for (var sub : entry.carriageMesh.submeshes()) {
+                        if (sub.materialId().startsWith("decal:")) {
+                            LacqueredBoardGroups.rebindImageIfCached(engine, sub.materialId().substring("decal:".length()));
+                        }
+                    }
+                    engine.registerCompiledModel(entry.carriageGeomId, entry.carriageMesh);
+                }
+                engine.structure(entry.carriageRevision);
+            }
+            entry.registeredClearGen = clearGen;
+        }
+    }
+
+    static Pose computeLivePose(AbstractContraptionEntity ace, float partialTick) {
+        Vec3 o, bx, by, bz;
+        if (ace instanceof SnapshotCarriageView car) {
+            var frame = HexieBridges.createPlayer().frame(car, partialTick);
+            var sable = HexieBridges.sable().render(ace.level(), ace.blockPosition(), partialTick);
+            Vec3 fo = frame.origin();
+            o = sable.toWorld(fo);
+            bx = sable.toWorld(fo.add(frame.x())).subtract(o);
+            by = sable.toWorld(fo.add(frame.y())).subtract(o);
+            bz = sable.toWorld(fo.add(frame.z())).subtract(o);
+        } else {
+            o = toWorldInterpolated(ace, Vec3.ZERO, partialTick);
+            bx = toWorldInterpolated(ace, new Vec3(1, 0, 0), partialTick).subtract(o);
+            by = toWorldInterpolated(ace, new Vec3(0, 1, 0), partialTick).subtract(o);
+            bz = toWorldInterpolated(ace, new Vec3(0, 0, 1), partialTick).subtract(o);
+        }
         double lx = bx.length(), ly = by.length(), lz = bz.length();
         if (lx < 1e-6 || ly < 1e-6 || lz < 1e-6) {
             return new Pose(new Vec(o.x, o.y, o.z), 0, 0, 0, 1);
@@ -882,12 +1199,14 @@ final class CreateContraptionGroups {
         if (entry.carriageGroupId != 0L && engine != null) {
             engine.removeGroup(entry.carriageGroupId);
         }
-        if (entry.carriageGeomId != null && engine != null) {
-            engine.unregisterModel(entry.carriageGeomId);
+        if (entry.carriageGeomId != null) {
+            releaseSharedRigidMesh(engine, entry.carriageGeomId);
         }
         entry.carriageGeomId = null;
         entry.carriageMesh = null;
         entry.carriageRevision = null;
+        entry.registeredClearGen = Long.MIN_VALUE;
+        entry.emittedOnce = false;
     }
 
     private static void evictDoorChild(HexieRenderEngine engine, ContraptionDoorChild child) {
@@ -898,6 +1217,9 @@ final class CreateContraptionGroups {
         child.geomIds.clear();
         child.revisions.clear();
         child.localPoses.clear();
+        child.registeredClearGen = Long.MIN_VALUE;
+        child.emittedOnce = false;
+        child.cachedPoses = null;
     }
 
     private static void clearDoorChildren(HexieRenderEngine engine, ContraptionEntry entry) {
@@ -908,6 +1230,10 @@ final class CreateContraptionGroups {
     }
 
     private static void evictEntry(HexieRenderEngine engine, ContraptionEntry entry) {
+        if (entry.cachedRenderLevel != null) {
+            ACTIVE_BY_RENDER_LEVEL.remove(entry.cachedRenderLevel);
+            entry.cachedRenderLevel = null;
+        }
         clearRigidMesh(engine, entry);
         clearDoorChildren(engine, entry);
         entry.carriageGroupId = 0L;
@@ -915,6 +1241,9 @@ final class CreateContraptionGroups {
         entry.baseRigidMeshes = List.of();
         entry.boardMesh = CompiledMesh.EMPTY;
         entry.fpMesh = CompiledMesh.EMPTY;
+        entry.boardPosSet = Set.of();
+        entry.fpPosSet = Set.of();
+        entry.headBolsterPosSet = Set.of();
         entry.boardSig = Long.MIN_VALUE;
         entry.fpSig = Long.MIN_VALUE;
         entry.doorsScanned = false;
@@ -925,6 +1254,8 @@ final class CreateContraptionGroups {
             evictEntry(engine, entry);
         }
         ACTIVE.clear();
+        ACTIVE_BY_RENDER_LEVEL.clear();
+        SHARED_RIGID_MESHES.clear();
         CUT_MASK_CACHE.clear();
     }
 

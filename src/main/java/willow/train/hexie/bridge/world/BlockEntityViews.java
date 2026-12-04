@@ -62,6 +62,7 @@ public interface BlockEntityViews {
         int harmony(int slot);
         String[] fields();
         boolean descriptionLeft();
+        default boolean hasVisualOverlay() { return true; }
         default BlockEntity asBlockEntity() { return (BlockEntity) this; }
     }
 
@@ -249,6 +250,12 @@ public interface BlockEntityViews {
     interface FreePlaceBlockEntityView {
         willow.train.hexie.core.freeplace.FreePlaceConfig config();
         void setConfig(willow.train.hexie.core.freeplace.FreePlaceConfig config);
+        default BlockEntity asBlockEntity() { return (BlockEntity) this; }
+    }
+
+    interface FreePaintPanelBlockEntityView {
+        willow.train.hexie.core.paint.FreePaintConfig config();
+        void setConfig(willow.train.hexie.core.paint.FreePaintConfig config);
         default BlockEntity asBlockEntity() { return (BlockEntity) this; }
     }
 

@@ -91,8 +91,11 @@ final class HexieRendererAdapter {
     private static final Map<String, CompiledMesh> ACTIVE_CUT_HOST_MESHES = new ConcurrentHashMap<>();
     private static final Map<Long, StructureRevision> ACTIVE_CUT_REVISIONS = new ConcurrentHashMap<>();
     private static final Map<Long, Long> ACTIVE_CUT_SIGS = new ConcurrentHashMap<>();
+    private static final Map<Long, GroupPose> CACHED_STATIC_POSES = new ConcurrentHashMap<>();
+    private static long lastAdapterClearGen = Long.MIN_VALUE;
     private static volatile boolean cutGroupsDirty = true;
     private static long lastCutSyncTick = Long.MIN_VALUE;
+    private static long lastCutSectionRev = Long.MIN_VALUE;
 
     private HexieRendererAdapter() {}
 
@@ -150,6 +153,10 @@ final class HexieRendererAdapter {
         if (engine != null) {
             SHELL_MODEL_CACHE.forEach(engine::registerCompiledModel);
         }
+    }
+
+    static void markCutGroupsDirty() {
+        cutGroupsDirty = true;
     }
 
     static boolean isShellBlock(Block block) {
@@ -392,9 +399,11 @@ final class HexieRendererAdapter {
         IMAGE_REQUEST_TIMES.clear();
         LacqueredBoardGroups.onLevelUnload(engine);
         FreePlaceGroups.onLevelUnload(engine);
+        FreePaintGroups.onLevelUnload(engine);
         DoorGroups.onLevelUnload(engine);
         BakedModelMeshCompiler.clearShadowCache();
         if (net.neoforged.fml.ModList.get().isLoaded("create")) {
+            BogeyGroups.onLevelUnload(engine);
             CreateContraptionGroups.onLevelUnload(engine);
             CreateContraptionCasters.clearCache();
         }
@@ -408,6 +417,14 @@ final class HexieRendererAdapter {
         return FreePlaceGroups.handleRender(view);
     }
 
+    static boolean handleFreePaintRender(willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view) {
+        return FreePaintGroups.handleRender(view);
+    }
+
+    static void evictBakedPaintHash(String hash) {
+        FreePaintGroups.evictBakedHash(hash);
+    }
+
     static boolean handleDoorRender(willow.train.hexie.bridge.world.BlockEntityViews.CustomRenderedDoorEntityView view) {
         return DoorGroups.handleRender(view);
     }
@@ -416,9 +433,71 @@ final class HexieRendererAdapter {
         return DoorGroups.isActive();
     }
 
+    static boolean handleWorldBogeyVisual(net.minecraft.core.Vec3i renderOrigin, com.mojang.blaze3d.vertex.PoseStack poseStack) {
+        return net.neoforged.fml.ModList.get().isLoaded("create")
+                && BogeyGroups.handleWorldBogeyVisual(renderOrigin, poseStack);
+    }
+
+    static boolean handleWorldBogeyRender(com.simibubi.create.content.trains.bogey.AbstractBogeyBlockEntity bogey) {
+        return net.neoforged.fml.ModList.get().isLoaded("create")
+                && BogeyGroups.handleWorldBogeyRender(bogey);
+    }
+
+    static boolean handleHeadBogeyRender(willow.train.hexie.bridge.world.BlockEntityViews.CRH2HeadEntityView head) {
+        return net.neoforged.fml.ModList.get().isLoaded("create")
+                && BogeyGroups.handleHeadBogeyRender(head);
+    }
+
+    static boolean isHeadBolsterManaged(willow.train.hexie.bridge.world.BlockEntityViews.CRH2HeadEntityView head) {
+        if (head == null || !net.neoforged.fml.ModList.get().isLoaded("create")) return false;
+        HexieRenderEngine engine = safeEngine();
+        if (engine == null) return false;
+        if (head.isCarriageView()) {
+            return CreateContraptionGroups.isHeadBolsterManaged(engine, head.asBlockEntity());
+        }
+        return BogeyGroups.handleHeadBogeyRender(head);
+    }
+
+    static boolean isContraptionDoorManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        HexieRenderEngine engine = safeEngine();
+        return engine != null && net.neoforged.fml.ModList.get().isLoaded("create")
+                && CreateContraptionGroups.isDoorManaged(engine, be);
+    }
+
+    static boolean isContraptionBoardManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        HexieRenderEngine engine = safeEngine();
+        return engine != null && net.neoforged.fml.ModList.get().isLoaded("create")
+                && CreateContraptionGroups.isBoardManaged(engine, be);
+    }
+
+    static boolean isIrisShadowPass() {
+        return ClientRenderState.isIrisShadowPass();
+    }
+
+    static boolean isContraptionFreePlaceManaged(net.minecraft.world.level.block.entity.BlockEntity be) {
+        HexieRenderEngine engine = safeEngine();
+        return engine != null && net.neoforged.fml.ModList.get().isLoaded("create")
+                && CreateContraptionGroups.isFreePlaceManaged(engine, be);
+    }
+
+    static boolean isContraptionBogeyManaged(com.simibubi.create.content.trains.entity.CarriageContraptionEntity entity,
+                                             com.simibubi.create.content.trains.entity.CarriageBogey bogey) {
+        return net.neoforged.fml.ModList.get().isLoaded("create")
+                && BogeyGroups.isContraptionBogeyManaged(entity, bogey);
+    }
+
+    static boolean isSnapshotBogeyManaged(com.simibubi.create.content.trains.entity.CarriageContraptionEntity entity,
+                                          int bogeyIndex) {
+        return net.neoforged.fml.ModList.get().isLoaded("create")
+                && BogeyGroups.isSnapshotBogeyManaged(entity, bogeyIndex);
+    }
+
     static void onSignResourcesReloaded() {
         LacqueredBoardGroups.onSignResourcesReloaded();
         DoorGroups.clearModelCaches();
+        if (net.neoforged.fml.ModList.get().isLoaded("create")) {
+            BogeyGroups.clearModelCaches();
+        }
     }
 
     static void publishChunkStickers(Level level, int chunkX, int chunkZ, List<StickerEntry> entries) {
@@ -596,6 +675,7 @@ final class HexieRendererAdapter {
         HexieRenderEngine engine = safeEngine();
         if (engine == null || level == null) return;
         cutGroupsDirty = false;
+        lastCutSectionRev = ClientRenderState.sectionRevision;
 
         List<StickerEntry> windows = BlockModelCutter.INSTANCE.snapshotActiveWindowEntries();
         if (windows.isEmpty()) {
@@ -681,6 +761,14 @@ final class HexieRendererAdapter {
                 BlockState st = level.getBlockState(bp);
                 sig = sig * 31L + bp.asLong();
                 sig = sig * 31L + System.identityHashCode(st);
+                if (FreePaintGroups.isFreePaintBlock(st)) {
+                    var be = level.getBlockEntity(bp);
+                    if (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView fpv) {
+                        sig = sig * 31L + fpv.config().renderSignature();
+                    }
+                    var fpc = HexieBridges.Client.freePaintClient();
+                    if (fpc != null) sig = sig * 31L + fpc.textureCacheRevision();
+                }
                 for (Direction d : Direction.values()) {
                     BlockPos np = bp.relative(d);
                     if (level.hasChunk(np.getX() >> 4, np.getZ() >> 4)) {
@@ -776,6 +864,8 @@ final class HexieRendererAdapter {
         BlockState state = level.getBlockState(pos);
         if (state.isAir()) return null;
         if (SHELL_BLOCKS.contains(state.getBlock())) return null;
+        // FreePaint panels are standard cuttable panels even though their vanilla RenderShape is INVISIBLE
+        if (FreePaintGroups.isFreePaintBlock(state)) return pos.immutable();
         if (state.getRenderShape() != RenderShape.INVISIBLE) return pos.immutable();
         // Invisible multi-block member cell (e.g. tall 25-series panel): locate non-StaticShell root below
         for (int dy = 1; dy <= 2; dy++) {
@@ -808,16 +898,23 @@ final class HexieRendererAdapter {
         var mc = Minecraft.getInstance();
         if (mc != null && mc.level != null) {
             long tick = mc.level.getGameTime();
-            if (cutGroupsDirty || (!ACTIVE_CUT_GROUPS.isEmpty() && tick != lastCutSyncTick)) {
+            boolean sectionChanged = ClientRenderState.sectionRevision != lastCutSectionRev;
+            if (cutGroupsDirty || (!ACTIVE_CUT_GROUPS.isEmpty() && sectionChanged && Math.abs(tick - lastCutSyncTick) >= 10L)) {
                 lastCutSyncTick = tick;
                 syncCutWindowGroups(mc.level);
             }
         }
-        // 1. Batched CRH1/CRH2 carriage StaticShell sections (auto-restore if cleared by /hexie_render clear or reload)
+        boolean needReverify = engine != null && lastAdapterClearGen != engine.clearGeneration();
+        if (needReverify) {
+            lastAdapterClearGen = engine.clearGeneration();
+            CACHED_STATIC_POSES.clear();
+        }
+        // 1. Batched CRH1/CRH2 carriage StaticShell sections (auto-restore only when clearGeneration changes!)
         for (var e : ACTIVE_SHELL_POSES.entrySet()) {
-            long groupId = e.getKey();
-            if (engine != null && !engine.hasGroup(groupId)) {
-                StructureRevision rev = ACTIVE_SHELL_REVISIONS.get(groupId);
+            Long boxedId = e.getKey();
+            long groupId = boxedId.longValue();
+            if (needReverify && !engine.hasGroup(groupId)) {
+                StructureRevision rev = ACTIVE_SHELL_REVISIONS.get(boxedId);
                 if (rev != null) {
                     for (var mr : rev.models()) {
                         CompiledMesh cm = SHELL_MODEL_CACHE.get(mr.geometryId());
@@ -826,13 +923,20 @@ final class HexieRendererAdapter {
                     engine.structure(rev);
                 }
             }
-            poses.add(new GroupPose(groupId, GroupPose.ROOT, e.getValue(), Optional.empty()));
+            Pose p = e.getValue();
+            GroupPose gp = CACHED_STATIC_POSES.get(boxedId);
+            if (gp == null || gp.evaluatedOrCurr() != p) {
+                gp = new GroupPose(groupId, GroupPose.ROOT, p, Optional.empty());
+                CACHED_STATIC_POSES.put(boxedId, gp);
+            }
+            poses.add(gp);
         }
 
         // 2. World-space poses for every active custom-sticker decal overlay group
-        for (long groupId : ACTIVE_DECAL_GROUPS.values()) {
-            if (engine != null && !engine.hasGroup(groupId)) {
-                StructureRevision rev = ACTIVE_DECAL_REVISIONS.get(groupId);
+        for (Long boxedId : ACTIVE_DECAL_GROUPS.values()) {
+            long groupId = boxedId.longValue();
+            if (needReverify && !engine.hasGroup(groupId)) {
+                StructureRevision rev = ACTIVE_DECAL_REVISIONS.get(boxedId);
                 if (rev != null) {
                     for (var mr : rev.models()) {
                         CompiledMesh cm = ACTIVE_DECAL_HOST_MESHES.get(mr.geometryId());
@@ -841,13 +945,19 @@ final class HexieRendererAdapter {
                     engine.structure(rev);
                 }
             }
-            poses.add(new GroupPose(groupId, GroupPose.ROOT, Pose.IDENTITY, Optional.empty()));
+            GroupPose gp = CACHED_STATIC_POSES.get(boxedId);
+            if (gp == null) {
+                gp = new GroupPose(groupId, GroupPose.ROOT, Pose.IDENTITY, Optional.empty());
+                CACHED_STATIC_POSES.put(boxedId, gp);
+            }
+            poses.add(gp);
         }
 
         // 3. World-space poses for unified non-StaticShell window-cut clusters (removed from Sodium & cached in HeXie)
-        for (long groupId : ACTIVE_CUT_GROUPS.values()) {
-            if (engine != null && !engine.hasGroup(groupId)) {
-                StructureRevision rev = ACTIVE_CUT_REVISIONS.get(groupId);
+        for (Long boxedId : ACTIVE_CUT_GROUPS.values()) {
+            long groupId = boxedId.longValue();
+            if (needReverify && !engine.hasGroup(groupId)) {
+                StructureRevision rev = ACTIVE_CUT_REVISIONS.get(boxedId);
                 if (rev != null) {
                     for (var mr : rev.models()) {
                         CompiledMesh cm = ACTIVE_CUT_HOST_MESHES.get(mr.geometryId());
@@ -856,18 +966,25 @@ final class HexieRendererAdapter {
                     engine.structure(rev);
                 }
             }
-            poses.add(new GroupPose(groupId, GroupPose.ROOT, Pose.IDENTITY, Optional.empty()));
+            GroupPose gp = CACHED_STATIC_POSES.get(boxedId);
+            if (gp == null) {
+                gp = new GroupPose(groupId, GroupPose.ROOT, Pose.IDENTITY, Optional.empty());
+                CACHED_STATIC_POSES.put(boxedId, gp);
+            }
+            poses.add(gp);
         }
 
-        // 4. Static world lacquered destination boards (水牌), free-placed models (随心放), & carriage doors
+        // 4. Static world FreePaint panels (BEFORE sticker overlays), lacquered boards, free-placed models, & doors
         if (mc != null && mc.level != null && engine != null) {
+            FreePaintGroups.collectHostFrame(mc.level, engine, poses);
             LacqueredBoardGroups.collectHostFrame(mc.level, engine, poses);
             FreePlaceGroups.collectHostFrame(mc.level, engine, poses);
             DoorGroups.collectHostFrame(mc.level, engine, partialTick, poses);
         }
 
-        // 5. Assembled Create trains & contraptions (StaticShell carriage shells, window-cut blocks, decals, and boards)
+        // 5. Assembled Create trains & contraptions (StaticShell carriage shells, window-cut blocks, decals, boards, & bogeys)
         if (mc != null && mc.level != null && engine != null && net.neoforged.fml.ModList.get().isLoaded("create")) {
+            BogeyGroups.collectWorldHostFrame(mc.level, engine, partialTick, poses);
             CreateContraptionGroups.collectHostFrame(mc.level, engine, partialTick, poses);
         }
     }
