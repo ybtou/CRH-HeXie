@@ -29,7 +29,7 @@ public final class SyncBridgeBootstrap {
     }
 
     public static void registerVehiclePayloads(RegisterPayloadHandlersEvent event) {
-        var channel = event.registrar("1").optional();
+        var channel = event.registrar("2").optional();
         channel.playToClient(CompositionPayload.TYPE, CompositionPayload.CODEC, (p, c) -> client.receive(p.message()));
         channel.playToClient(InterestPayload.TYPE, InterestPayload.CODEC, (p, c) -> client.receive(p.message()));
         channel.playToClient(BodyPayload.TYPE, BodyPayload.CODEC, (p, c) -> client.receive(p.message()));
@@ -41,7 +41,13 @@ public final class SyncBridgeBootstrap {
         channel.playToServer(StickerRemovePacket.TYPE, StickerRemovePacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(StickerImageUploadPacket.TYPE, StickerImageUploadPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(StickerImageRequestPacket.TYPE, StickerImageRequestPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToClient(StickerImageMissingS2CPacket.TYPE, StickerImageMissingS2CPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToServer(StickerImageRestoreC2SPacket.TYPE, StickerImageRestoreC2SPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToClient(StickerImageSyncPacket.TYPE, StickerImageSyncPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToClient(willow.train.hexie.sync.paint.PaintMissingS2CPacket.TYPE,
+                willow.train.hexie.sync.paint.PaintMissingS2CPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToServer(willow.train.hexie.sync.paint.PaintRestoreC2SPacket.TYPE,
+                willow.train.hexie.sync.paint.PaintRestoreC2SPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToClient(StickerChunkSyncPacket.TYPE, StickerChunkSyncPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(willow.train.hexie.sync.freeplace.FreePlaceUpdatePacket.TYPE,
                 willow.train.hexie.sync.freeplace.FreePlaceUpdatePacket.CODEC, (p, c) -> p.handle(c));
@@ -67,6 +73,10 @@ public final class SyncBridgeBootstrap {
                 willow.train.hexie.sync.paint.FreePaintRoofApplyC2SPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(willow.train.hexie.sync.paint.FreePaintRoofPresetSaveC2SPacket.TYPE,
                 willow.train.hexie.sync.paint.FreePaintRoofPresetSaveC2SPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToServer(willow.train.hexie.sync.paint.FreePaintOmniApplyC2SPacket.TYPE,
+                willow.train.hexie.sync.paint.FreePaintOmniApplyC2SPacket.CODEC, (p, c) -> p.handle(c));
+        channel.playToServer(willow.train.hexie.sync.paint.FreePaintOmniPresetSaveC2SPacket.TYPE,
+                willow.train.hexie.sync.paint.FreePaintOmniPresetSaveC2SPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(willow.train.hexie.sync.modelworkbench.ModelWorkbenchApplyC2SPacket.TYPE,
                 willow.train.hexie.sync.modelworkbench.ModelWorkbenchApplyC2SPacket.CODEC, (p, c) -> p.handle(c));
         channel.playToServer(willow.train.hexie.sync.modelworkbench.ModelWorkbenchAssetChunkC2SPacket.TYPE,

@@ -8,6 +8,7 @@ import java.util.function.Consumer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
 import willow.train.hexie.core.paint.FreePaintConfig;
+import willow.train.hexie.core.paint.FreePaintOmniConfig;
 import willow.train.hexie.core.paint.FreePaintRoofConfig;
 import willow.train.hexie.core.paint.PaintPresetEntry;
 
@@ -46,6 +47,22 @@ public interface FreePaintClientBridge {
     /** Sets the active Free Paint Roof config for quick-stamping. */
     void setActiveRoofStampConfig(FreePaintRoofConfig config);
 
+    /** Opens the Free Paint Omni Block 3D studio editor for a placed world omni block. */
+    void openWorldOmniEditor(BlockPos pos);
+
+    /** Opens the Free Paint Omni Block 3D editor for a custom callback target (e.g., Create contraption). */
+    void openCustomOmniEditor(FreePaintOmniConfig initialConfig, String titleSuffix,
+                              Consumer<FreePaintOmniConfig> onApply);
+
+    /** Opens the standalone Free Paint Omni Block studio. */
+    void openOmniStudioEditor();
+
+    /** Currently active Free Paint Omni Block config for brush quick-stamping. */
+    FreePaintOmniConfig activeOmniStampConfig();
+
+    /** Sets the active Free Paint Omni Block config for quick-stamping. */
+    void setActiveOmniStampConfig(FreePaintOmniConfig config);
+
     /** Returns raw PNG bytes from client memory/disk cache if present, or null (and queues lazy batch request). */
     byte[] getOrRequestBlob(String hash);
 
@@ -55,7 +72,7 @@ public interface FreePaintClientBridge {
     /** Stores a newly encoded local PNG blob into client memory + disk cache immediately before/during upload. */
     void putLocalBlob(String hash, byte[] pngBytes);
 
-    /** Called when server sends initial manifest on login; compares once against local disk index and sends ack. */
+    /** Called when server sends initial manifest on login; queues missing preset images and acknowledges the manifest. */
     void onManifestSync(long manifestVersion, Set<String> serverActiveHashes, List<PaintPresetEntry> presets);
 
     /** Called when server broadcasts a delta (added/removed hashes, updated/deleted presets). */
@@ -65,7 +82,7 @@ public interface FreePaintClientBridge {
     /** Called when server replies to a lazy batch request or pushes newly uploaded blobs. */
     void onBlobsReceived(Map<String, byte[]> blobs);
 
-    /** Returns true if the server manifest already contains this hash (client can skip PNG upload). */
+    /** Returns true if the current server advertises this hash; this is not proof of a durable file. */
     boolean serverKnowsHash(String hash);
 
     /** Current synced saved presets list (for Creative Mode inventory & one-click livery switcher). */

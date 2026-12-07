@@ -433,6 +433,10 @@ final class HexieRendererAdapter {
         return FreePaintGroups.handleRoofRender(view);
     }
 
+    static boolean handleFreePaintOmniRender(willow.train.hexie.bridge.world.BlockEntityViews.FreePaintOmniBlockEntityView view) {
+        return FreePaintGroups.handleOmniRender(view);
+    }
+
     static void evictBakedPaintHash(String hash) {
         FreePaintGroups.evictBakedHash(hash);
     }
@@ -824,10 +828,14 @@ final class HexieRendererAdapter {
                 BlockState st = level.getBlockState(bp);
                 sig = sig * 31L + bp.asLong();
                 sig = sig * 31L + System.identityHashCode(st);
-                if (FreePaintGroups.isFreePaintBlock(st)) {
+                if (FreePaintGroups.isAnyFreePaintBlock(st)) {
                     var be = level.getBlockEntity(bp);
                     if (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView fpv) {
                         sig = sig * 31L + fpv.config().renderSignature();
+                    } else if (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintRoofBlockEntityView frv) {
+                        sig = sig * 31L + frv.config().renderSignature();
+                    } else if (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintOmniBlockEntityView fov) {
+                        sig = sig * 31L + fov.config().renderSignature();
                     }
                     var fpc = HexieBridges.Client.freePaintClient();
                     if (fpc != null) sig = sig * 31L + fpc.textureCacheRevision();
@@ -1052,7 +1060,7 @@ final class HexieRendererAdapter {
         // 5. Assembled Create trains & contraptions (StaticShell carriage shells, window-cut blocks, decals, boards, & bogeys)
         if (mc != null && mc.level != null && engine != null && net.neoforged.fml.ModList.get().isLoaded("create")) {
             BogeyGroups.collectWorldHostFrame(mc.level, engine, partialTick, poses);
-            CreateContraptionGroups.collectHostFrame(mc.level, engine, partialTick, poses);
+            CreateContraptionGroups.collectHostFrame(mc.level, engine, partialTick, poses, deforms);
         }
     }
 

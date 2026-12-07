@@ -26,9 +26,11 @@ import net.neoforged.neoforge.common.NeoForge;
 import org.joml.Matrix4f;
 import willow.train.hexie.bridge.HexieBridges;
 import willow.train.hexie.bridge.paint.FreePaintClientBridge;
+import willow.train.hexie.bridge.world.BlockEntityViews.FreePaintOmniBlockEntityView;
 import willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView;
 import willow.train.hexie.bridge.world.BlockEntityViews.FreePaintRoofBlockEntityView;
 import willow.train.hexie.core.paint.FreePaintConfig;
+import willow.train.hexie.core.paint.FreePaintOmniConfig;
 import willow.train.hexie.core.paint.FreePaintRoofConfig;
 import willow.train.hexie.core.paint.PaintLimits;
 import willow.train.hexie.core.paint.PaintPresetEntry;
@@ -36,24 +38,23 @@ import willow.train.hexie.core.util.general.ItemData;
 
 /**
  * Client-side controller implementing {@link FreePaintClientBridge}:
- * - Event-driven manifest comparison on login (compares once against disk cache index, zero per-tick scans).
+ * - Event-driven manifest synchronization; local PNG files, rather than an index, prove cache readiness.
  * - Batched lazy fetch queue for hashes referenced by visible blocks/contraptions or saved presets.
  * - Live saved presets catalog synchronized into Creative Mode inventory.
  */
 public final class FreePaintClientController implements FreePaintClientBridge {
     private static final FreePaintClientController INSTANCE = new FreePaintClientController();
-    private static final long REQUEST_COOLDOWN_MS = 3000L;
 
     private final PaintClientDiskCache diskCache = new PaintClientDiskCache();
     private final Set<String> serverKnownHashes = ConcurrentHashMap.newKeySet();
     private final Map<String, PaintPresetEntry> savedPresets = new LinkedHashMap<>();
-    private final Map<String, Long> pendingRequests = new ConcurrentHashMap<>();
-    private final Set<String> queuedBatchHashes = ConcurrentHashMap.newKeySet();
+    private final willow.train.hexie.core.util.general.BlobRequestQueue requests = new willow.train.hexie.core.util.general.BlobRequestQueue();
     private final List<Runnable> presetListeners = new CopyOnWriteArrayList<>();
     private final AtomicLong textureCacheRevision = new AtomicLong(1L);
 
     private volatile FreePaintConfig activeStampConfig = FreePaintConfig.DEFAULT;
     private volatile FreePaintRoofConfig activeRoofStampConfig = FreePaintRoofConfig.DEFAULT;
+    private volatile FreePaintOmniConfig activeOmniStampConfig = FreePaintOmniConfig.DEFAULT;
     private volatile long serverManifestVersion = 0L;
 
     private FreePaintClientController() {}
@@ -69,24 +70,12 @@ public final class FreePaintClientController implements FreePaintClientBridge {
 
     @SubscribeEvent
     public void onClientTick(ClientTickEvent.Post event) {
-        if (queuedBatchHashes.isEmpty()) return;
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.player == null || mc.getConnection() == null) {
-            queuedBatchHashes.clear();
+            requests.clear();
             return;
         }
-        long now = System.currentTimeMillis();
-        List<String> batch = new ArrayList<>(PaintLimits.MAX_BATCH_REQUEST);
-        var it = queuedBatchHashes.iterator();
-        while (it.hasNext() && batch.size() < PaintLimits.MAX_BATCH_REQUEST) {
-            String hash = it.next();
-            it.remove();
-            if (diskCache.hasHash(hash)) continue;
-            Long lastReq = pendingRequests.get(hash);
-            if (lastReq != null && now - lastReq < REQUEST_COOLDOWN_MS) continue;
-            pendingRequests.put(hash, now);
-            batch.add(hash);
-        }
+        List<String> batch = requests.poll(System.currentTimeMillis(), PaintLimits.MAX_BATCH_REQUEST, diskCache::hasHash);
         if (!batch.isEmpty()) {
             HexieBridges.sync().sendPaintBatchRequest(batch);
         }
@@ -118,10 +107,8 @@ public final class FreePaintClientController implements FreePaintClientBridge {
             activeStampConfig = updated;
             Map<String, byte[]> blobs = new LinkedHashMap<>();
             for (String h : updated.allReferencedHashes()) {
-                if (!serverKnowsHash(h)) {
-                    byte[] data = diskCache.get(h);
-                    if (data != null && data.length > 0) blobs.put(h, data);
-                }
+                byte[] data = diskCache.get(h);
+                if (data != null && data.length > 0) blobs.put(h, data);
             }
             HexieBridges.sync().sendFreePaintApply(pos, updated, blobs);
         }));
@@ -176,10 +163,8 @@ public final class FreePaintClientController implements FreePaintClientBridge {
             activeRoofStampConfig = updated;
             Map<String, byte[]> blobs = new LinkedHashMap<>();
             for (String h : updated.allReferencedHashes()) {
-                if (!serverKnowsHash(h)) {
-                    byte[] data = diskCache.get(h);
-                    if (data != null && data.length > 0) blobs.put(h, data);
-                }
+                byte[] data = diskCache.get(h);
+                if (data != null && data.length > 0) blobs.put(h, data);
             }
             HexieBridges.sync().sendFreePaintRoofApply(pos, updated, blobs);
         }));
@@ -222,11 +207,66 @@ public final class FreePaintClientController implements FreePaintClientBridge {
     }
 
     @Override
+    public void openWorldOmniEditor(BlockPos pos) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) return;
+        BlockEntity be = mc.level.getBlockEntity(pos);
+        FreePaintOmniConfig initial = (be instanceof FreePaintOmniBlockEntityView view)
+                ? view.config() : FreePaintOmniConfig.DEFAULT;
+        var anchor = FreePaintEntranceAnimator.WorldAnchor.captureFromBlock(pos);
+        mc.setScreen(new FreePaintOmniScreen(initial, "", anchor, updated -> {
+            activeOmniStampConfig = updated;
+            Map<String, byte[]> blobs = new LinkedHashMap<>();
+            for (String h : updated.allReferencedHashes()) {
+                byte[] data = diskCache.get(h);
+                if (data != null && data.length > 0) blobs.put(h, data);
+            }
+            HexieBridges.sync().sendFreePaintOmniApply(pos, updated, blobs);
+        }));
+    }
+
+    @Override
+    public void openCustomOmniEditor(FreePaintOmniConfig initialConfig, String titleSuffix,
+                                     Consumer<FreePaintOmniConfig> onApply) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) return;
+        var anchor = FreePaintEntranceAnimator.WorldAnchor.captureFromHit();
+        mc.setScreen(new FreePaintOmniScreen(
+                initialConfig != null ? initialConfig : FreePaintOmniConfig.DEFAULT,
+                titleSuffix != null ? titleSuffix : "",
+                anchor,
+                updated -> {
+                    activeOmniStampConfig = updated;
+                    if (onApply != null) onApply.accept(updated);
+                }));
+    }
+
+    @Override
+    public void openOmniStudioEditor() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) return;
+        mc.setScreen(new FreePaintOmniScreen(activeOmniStampConfig, "Studio",
+                updated -> activeOmniStampConfig = updated));
+    }
+
+    @Override
+    public FreePaintOmniConfig activeOmniStampConfig() {
+        return activeOmniStampConfig;
+    }
+
+    @Override
+    public void setActiveOmniStampConfig(FreePaintOmniConfig config) {
+        if (config != null) {
+            this.activeOmniStampConfig = config;
+        }
+    }
+
+    @Override
     public byte[] getOrRequestBlob(String hash) {
         if (!PaintLimits.isValidHash(hash)) return null;
         byte[] data = diskCache.get(hash);
         if (data != null) return data;
-        queuedBatchHashes.add(hash);
+        requests.enqueue(hash);
         return null;
     }
 
@@ -261,18 +301,17 @@ public final class FreePaintClientController implements FreePaintClientBridge {
         }
         // Single diff on login: identify missing preset previews so saved Creative items preview immediately;
         // other world blocks fetch lazily on demand when rendered.
-        List<String> immediateMissing = new ArrayList<>();
+
         if (presets != null) {
             for (PaintPresetEntry p : presets) {
                 for (String h : p.allReferencedHashes()) {
-                    if (!diskCache.hasHash(h) && immediateMissing.size() < PaintLimits.MAX_BATCH_REQUEST
-                            && !immediateMissing.contains(h)) {
-                        immediateMissing.add(h);
+                    if (!diskCache.hasHash(h)) {
+                        requests.enqueue(h);
                     }
                 }
             }
         }
-        HexieBridges.sync().sendPaintSyncAck(manifestVersion, immediateMissing);
+        HexieBridges.sync().sendPaintSyncAck(manifestVersion, List.of());
         notifyPresetListeners();
         textureCacheRevision.incrementAndGet();
     }
@@ -286,10 +325,7 @@ public final class FreePaintClientController implements FreePaintClientBridge {
         }
         if (removedHashes != null && !removedHashes.isEmpty()) {
             serverKnownHashes.removeAll(removedHashes);
-            for (String hash : removedHashes) {
-                diskCache.evict(hash);
-            }
-            textureCacheRevision.incrementAndGet();
+            // Server metadata never authorizes deleting a player's local files.
         }
         boolean presetsChanged = false;
         synchronized (savedPresets) {
@@ -305,7 +341,7 @@ public final class FreePaintClientController implements FreePaintClientBridge {
                     // Queue missing preset textures lazily across all faces / roof slots
                     for (String h : p.allReferencedHashes()) {
                         if (!diskCache.hasHash(h)) {
-                            queuedBatchHashes.add(h);
+                            requests.enqueue(h);
                         }
                     }
                 }
@@ -321,10 +357,12 @@ public final class FreePaintClientController implements FreePaintClientBridge {
         if (blobs == null || blobs.isEmpty()) return;
         boolean anyStored = false;
         for (var e : blobs.entrySet()) {
-            pendingRequests.remove(e.getKey());
-            queuedBatchHashes.remove(e.getKey());
             if (diskCache.put(e.getKey(), e.getValue())) {
+                requests.complete(e.getKey());
+                serverKnownHashes.add(e.getKey());
                 anyStored = true;
+            } else {
+                requests.enqueue(e.getKey());
             }
         }
         if (anyStored) {
@@ -353,12 +391,18 @@ public final class FreePaintClientController implements FreePaintClientBridge {
         if (list.isEmpty()) return List.of();
         Item panelItem = HexieBridges.worldRegistry().blockInit().freePaintPanel().asItem();
         Item roofItem = HexieBridges.worldRegistry().blockInit().freePaintRoof().asItem();
+        Item omniItem = HexieBridges.worldRegistry().blockInit().freePaintOmni().asItem();
         List<ItemStack> stacks = new ArrayList<>(list.size());
         for (PaintPresetEntry entry : list) {
             if (entry.isRoof() && entry.roofConfig() != null) {
                 ItemStack stack = new ItemStack(roofItem);
                 ItemData.setTagElement(stack, FreePaintRoofConfig.NBT_KEY,
                         entry.roofConfig().withPreset(entry.id(), entry.name()).writeNbt());
+                stacks.add(stack);
+            } else if (entry.isOmni() && entry.omniConfig() != null) {
+                ItemStack stack = new ItemStack(omniItem);
+                ItemData.setTagElement(stack, FreePaintOmniConfig.NBT_KEY,
+                        entry.omniConfig().withPreset(entry.id(), entry.name()).writeNbt());
                 stacks.add(stack);
             } else {
                 ItemStack stack = new ItemStack(panelItem);
@@ -383,12 +427,12 @@ public final class FreePaintClientController implements FreePaintClientBridge {
     @Override
     public void onDisconnect() {
         serverKnownHashes.clear();
-        pendingRequests.clear();
-        queuedBatchHashes.clear();
+        requests.clear();
         serverManifestVersion = 0L;
         synchronized (savedPresets) {
             savedPresets.clear();
         }
+        textureCacheRevision.incrementAndGet();
         notifyPresetListeners();
     }
 
@@ -397,7 +441,7 @@ public final class FreePaintClientController implements FreePaintClientBridge {
         if (hashes == null) return;
         for (String h : hashes) {
             if (PaintLimits.isValidHash(h) && !diskCache.hasHash(h)) {
-                queuedBatchHashes.add(h);
+                requests.enqueue(h);
             }
         }
     }

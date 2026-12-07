@@ -372,7 +372,8 @@ final class PacketDispatch implements SyncBridge {
             net.minecraft.world.level.ChunkPos chunkPos,
             java.util.List<willow.train.hexie.core.sticker.StickerEntry> entries) {
         PacketDistributor.sendToPlayersTrackingChunk(level, chunkPos,
-                new willow.train.hexie.sync.sticker.StickerChunkSyncPacket(chunkPos.x, chunkPos.z, entries));
+                new willow.train.hexie.sync.sticker.StickerChunkSyncPacket(level.dimension().location(), chunkPos.x, chunkPos.z,
+                        HexieBridges.sticker().chunkRevision(level, chunkPos.x, chunkPos.z), entries));
     }
 
     @Override
@@ -428,6 +429,21 @@ final class PacketDispatch implements SyncBridge {
                                             willow.train.hexie.core.paint.FreePaintRoofConfig config,
                                             java.util.Map<String, byte[]> newBlobs) {
         PacketDistributor.sendToServer(new willow.train.hexie.sync.paint.FreePaintRoofPresetSaveC2SPacket(
+                presetId, presetName, config, newBlobs == null ? java.util.Map.of() : newBlobs));
+    }
+
+    @Override
+    public void sendFreePaintOmniApply(BlockPos pos, willow.train.hexie.core.paint.FreePaintOmniConfig config,
+                                       java.util.Map<String, byte[]> newBlobs) {
+        PacketDistributor.sendToServer(new willow.train.hexie.sync.paint.FreePaintOmniApplyC2SPacket(
+                pos, config, newBlobs == null ? java.util.Map.of() : newBlobs));
+    }
+
+    @Override
+    public void sendFreePaintOmniPresetSave(String presetId, String presetName,
+                                            willow.train.hexie.core.paint.FreePaintOmniConfig config,
+                                            java.util.Map<String, byte[]> newBlobs) {
+        PacketDistributor.sendToServer(new willow.train.hexie.sync.paint.FreePaintOmniPresetSaveC2SPacket(
                 presetId, presetName, config, newBlobs == null ? java.util.Map.of() : newBlobs));
     }
 

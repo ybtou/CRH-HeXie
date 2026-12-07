@@ -400,7 +400,7 @@ final class CreateContraptionGroups {
     }
 
     static void collectHostFrame(ClientLevel level, HexieRenderEngine engine,
-                                 float partialTick, List<GroupPose> poses) {
+                                 float partialTick, List<GroupPose> poses, List<dev.hexie.renderer.ProceduralDeform> deforms) {
         if (level == null || engine == null) return;
         var seen = Collections.newSetFromMap(new IdentityHashMap<Contraption, Boolean>());
         var carriageGroupIds = new IdentityHashMap<com.simibubi.create.content.trains.entity.CarriageContraptionEntity, Long>();
@@ -567,7 +567,7 @@ final class CreateContraptionGroups {
         }
 
         // 3. Collect all assembled train bogeys (Create + Snapshot/Simurail) into HeXieRenderer!
-        BogeyGroups.collectContraptionBogeys(level, engine, partialTick, poses, carriageGroupIds);
+        BogeyGroups.collectContraptionBogeys(level, engine, partialTick, poses, deforms, carriageGroupIds);
 
         // Evict groups for removed/unloaded contraptions (with a 3-frame grace window for fast-moving entities
         // crossing chunk-section tracking boundaries so carriage shells & doors never blink for 1 frame!)
@@ -771,6 +771,11 @@ final class CreateContraptionGroups {
                         : willow.train.hexie.core.paint.FreePaintRoofConfig.readNbt(info.nbt());
                 items.add(FreePaintGroups.Placement.ofRoof(bp, FreePaintGroups.facingOf(info.state()),
                         rcfg, FreePaintGroups.isRoofAcOpen(info.state())));
+            } else if (FreePaintGroups.isFreePaintOmniBlock(info.state())) {
+                var ocfg = (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintOmniBlockEntityView view)
+                        ? view.config()
+                        : willow.train.hexie.core.paint.FreePaintOmniConfig.readNbt(info.nbt());
+                items.add(FreePaintGroups.Placement.ofOmni(bp, FreePaintGroups.facingOf(info.state()), ocfg));
             } else {
                 var cfg = (be instanceof willow.train.hexie.bridge.world.BlockEntityViews.FreePaintPanelBlockEntityView view)
                         ? view.config()
