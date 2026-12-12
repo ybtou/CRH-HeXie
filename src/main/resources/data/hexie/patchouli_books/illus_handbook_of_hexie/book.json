@@ -1,0 +1,10 @@
+{
+  "name": "hexie.handbook.name",
+  "landing_text": "hexie.handbook.landing",
+  "model": "hexie:crh_logo",
+  "creative_tab": "hexie:hexie_main",
+  "show_progress": true,
+  "use_resource_pack": true,
+  "i18n": true,
+  "version": 2
+}
