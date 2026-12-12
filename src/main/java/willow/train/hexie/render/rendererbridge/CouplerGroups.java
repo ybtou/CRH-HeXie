@@ -46,6 +46,20 @@ final class CouplerGroups {
     private static final AtomicLong NEXT_WORLD_COUPLER_ID = new AtomicLong(WORLD_COUPLER_GROUP_PREFIX + 1L);
     private static final AtomicLong NEXT_WORLD_CHUNK_ID = new AtomicLong(WORLD_COUPLER_CHUNK_PREFIX + 1L);
 
+    /**
+     * A Sable physics plot promotes its blocks into the client level at far coordinates (tens of
+     * millions of blocks from the origin). The HeXieRenderer arena carries group poses through
+     * float precision, where such a coordinate already has a multi-block ulp, so a coupler out
+     * there collapses to an invisible sliver. Those couplers must stay on the vanilla block-entity
+     * renderer path, whose pose is camera relative and stays exact no matter how far out they sit.
+     * Mirrors {@code DoorGroups#rendererCanPlace} used for the same plot-door regression.
+     */
+    private static final int RENDERER_COORDINATE_LIMIT = 1 << 22;
+
+    private static boolean rendererCanPlace(BlockPos pos) {
+        return Math.abs(pos.getX()) <= RENDERER_COORDINATE_LIMIT && Math.abs(pos.getZ()) <= RENDERER_COORDINATE_LIMIT;
+    }
+
     private record PartKey(String modelId, BellowsDeformation deform) {}
     private record RawPart(PartialModel model, BellowsDeformation deform, Pose pose) {}
     private record CouplerBundle(String geomId, CompiledMesh mesh, Pose worldPose) {}
@@ -245,6 +259,7 @@ final class CouplerGroups {
         }
 
         BlockPos pos = be.getBlockPos().immutable();
+        if (!rendererCanPlace(pos)) return false;
         WorldCouplerEntry entry = TRACKED_WORLD.get(pos);
         if (entry == null) {
             entry = new WorldCouplerEntry(pos);
@@ -300,6 +315,12 @@ final class CouplerGroups {
         for (int idx = TRACKED_WORLD_LIST.size() - 1; idx >= 0; idx--) {
             WorldCouplerEntry entry = TRACKED_WORLD_LIST.get(idx);
             BlockPos pos = entry.pos;
+            if (!rendererCanPlace(pos)) {
+                evictWorldEntry(engine, entry);
+                TRACKED_WORLD.remove(pos);
+                swapRemove(idx);
+                continue;
+            }
             CouplerBlockEntityView coupler = entry.cachedCoupler;
             boolean inSlice = validateSlice && ((idx & 15) == worldValidatePhase);
             boolean checkThis = coupler == null || coupler.asBlockEntity().isRemoved() || inSlice;
