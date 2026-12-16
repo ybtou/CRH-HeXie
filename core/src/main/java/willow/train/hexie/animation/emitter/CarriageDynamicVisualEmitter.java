@@ -613,6 +613,11 @@ public final class CarriageDynamicVisualEmitter {
     private final Map<UUID, Set<Long>> childGroupsByCarriage = new HashMap<>();
     private Set<Long> spareLiveChildren;
     private Set<String> spareLiveSurfaces;
+    // Sable plots render HeXie blocks exclusively through this emitter, so vanilla chunk meshing
+    // never draws a static-world coupler base; emit it here instead. Normal worlds keep vanilla's.
+    private boolean emitStaticCouplerBase;
+
+    public void setEmitStaticCouplerBase(boolean value) { this.emitStaticCouplerBase = value; }
     private static final class CachedStaticAttachment {
         BlockStateData srcState;
         long bodyGid;
@@ -2267,7 +2272,8 @@ public final class CarriageDynamicVisualEmitter {
                             ^ (Float.floatToIntBits(adapterKnuckle) * 17L);
                     emitPoseAnimatedPartsCached(builder, gid, bodyGid, ActionGroupFrame.GroupKind.COUPLER,
                             RenderPose.translated(cell.x(), cell.y(), cell.z()),
-                            wSig, () -> emitWorldCouplerDynamicParts(modelId, facing, prog, adapter, adapterKnuckle),
+                            wSig, () -> emitWorldCouplerDynamicParts(modelId, facing, prog, adapter, adapterKnuckle,
+                                    emitStaticCouplerBase),
                             InstanceParams.DEFAULT, liveChildren);
                 } else {
                     // Running carriage coupler (verbatim SnapshotCouplerRenderer / CoveredCouplerRenderer):
@@ -4382,13 +4388,23 @@ public final class CarriageDynamicVisualEmitter {
             float progress,
             CouplerCellData.AdapterRecord adapter,
             float adapterKnuckleProgress) {
+        return emitWorldCouplerDynamicParts(modelId, facing, progress, adapter, adapterKnuckleProgress, false);
+    }
+
+    static List<ModelPartRef> emitWorldCouplerDynamicParts(
+            String modelId,
+            Face facing,
+            float progress,
+            CouplerCellData.AdapterRecord adapter,
+            float adapterKnuckleProgress,
+            boolean includeStaticBlockBody) {
         if (adapter == null || adapter.items().size() <= 1) {
             String adapterId = adapter != null ? adapter.outer().itemId() : "";
             return CouplerRenderEmitter.emitWorldCoupler(
-                    modelId, facing, progress, adapterId, adapterKnuckleProgress, false);
+                    modelId, facing, progress, adapterId, adapterKnuckleProgress, includeStaticBlockBody);
         }
         List<ModelPartRef> out = new ArrayList<>(CouplerRenderEmitter.emitWorldCoupler(
-                modelId, facing, progress, "", 0.0f, false));
+                modelId, facing, progress, "", 0.0f, includeStaticBlockBody));
         Mat4 rootContact = InterCarriageVisualEmitter.blockFacingTransform(facing)
                 .mul(Mat4.translation(contactPointForCoupler(modelId)));
         out.addAll(CouplerRenderEmitter.emitAdapterStack(adapter, canonicalCouplerModelForPath(modelId), rootContact, adapterKnuckleProgress));

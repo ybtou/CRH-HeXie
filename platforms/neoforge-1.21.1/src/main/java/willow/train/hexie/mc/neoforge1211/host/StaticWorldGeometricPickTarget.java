@@ -218,6 +218,19 @@ public final class StaticWorldGeometricPickTarget implements PickableTarget {
         return isRangePickedDoor(b) || b instanceof PackEndFaceBlocks.Carriage25GEndFaceBlock;
     }
 
+    /**
+     * True when Minecraft's own block ray already lands on the same target as {@code hit}: the door the
+     * geometric pick resolved (either half or member cell counts) or, for any other owned block, that
+     * same block. Right-click use must then stay on the vanilla chain so block use, item use and other
+     * mods' {@code RightClickBlock} handlers still run; the geometric reroute only exists to reach
+     * oversized or out-of-cell geometry that vanilla misses or lands farther behind.
+     */
+    public static boolean vanillaHitsSameTarget(StaticHitPayload hit, BlockHitResult vanilla) {
+        if (hit == null || vanilla == null) return false;
+        if (isDoorHit(hit)) return isSameDoorTarget(vanilla.getBlockPos(), hit.targetPos());
+        return vanilla.getBlockPos().equals(hit.targetPos());
+    }
+
     /** Verbatim {@code ClientGeometricPicker.use} reroute predicate for right-click interaction hooks. */
     public static boolean shouldRerouteUse(Player player, InteractionHand hand, Vec3 eye,
                                            StaticHitPayload hit, HitResult vanilla) {

@@ -20,17 +20,17 @@ import willow.train.hexie.base.spatial.model.Vec;
  */
 public final class EmuDoorKinematics {
 
-    // ---- Shared 100-tick EMU passenger door animation constants ----
+    // ---- Shared 60-tick EMU passenger door animation constants ----
 
-    /** Full CRH1A plug-sliding door travel duration: 5 seconds at 20 TPS (100 ticks). */
-    public static final int CRH1_ANIM_TICKS = 5 * 20;
+    /** Full CRH1A plug-sliding door travel duration: 3 seconds at 20 TPS (60 ticks). */
+    public static final int CRH1_ANIM_TICKS = 3 * 20;
 
-    /** Full CRH2A passenger sliding door travel duration: 5 seconds at 20 TPS (100 ticks). */
-    public static final int CRH2_ANIM_TICKS = 5 * 20;
+    /** Full CRH2A passenger sliding door travel duration: 3 seconds at 20 TPS (60 ticks). */
+    public static final int CRH2_ANIM_TICKS = 3 * 20;
 
     // ---- CRH1A two-phase outward-plug + longitudinal-slide door constants (CRH1DoorGeometry) ----
 
-    /** Fraction of the 100-tick cycle spent unplugging outward before sliding longitudinally. */
+    /** Fraction of the 60-tick cycle spent unplugging outward before sliding longitudinally. */
     public static final float CRH1_UNPLUG_PHASE = 0.25f;
 
     /** Outward plug travel in blocks (1 pixel = 1/16 block along north-facing -Z). */
@@ -121,7 +121,7 @@ public final class EmuDoorKinematics {
             return this == PASSENGER;
         }
 
-        /** Cab door uses continuous chaser speed {@link #CRH2_ANIMATION_SPEED} (duration 0); passenger doors use 100 ticks. */
+        /** Cab door uses continuous chaser speed {@link #CRH2_ANIMATION_SPEED} (duration 0); passenger doors use 60 ticks. */
         public int animationDurationTicks() {
             return this == CAB ? 0 : CRH2_ANIM_TICKS;
         }

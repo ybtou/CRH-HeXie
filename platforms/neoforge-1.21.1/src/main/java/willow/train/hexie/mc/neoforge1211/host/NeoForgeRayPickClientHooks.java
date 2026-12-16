@@ -7,6 +7,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
@@ -228,6 +229,12 @@ public final class NeoForgeRayPickClientHooks {
         }
         // Console control hits are handled strictly by unseated directClick (suppressing arm swing).
         if (sp.hasControlHit()) {
+            return;
+        }
+        // Vanilla already points at this same door/block: leave the use chain alone so block use, item use
+        // and other mods' RightClickBlock handlers (e.g. Drive-By-Wire wires) still run. The geometric
+        // reroute exists only to reach oversized/out-of-cell geometry that vanilla misses or hits behind.
+        if (mc.hitResult instanceof BlockHitResult vanilla && StaticWorldGeometricPickTarget.vanillaHitsSameTarget(sp, vanilla)) {
             return;
         }
         // Pure client-picked direct C2S interact (L15945: zero server raycast/collision rejection for out-of-cell leaves).

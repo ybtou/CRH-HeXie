@@ -4,6 +4,21 @@ import java.util.*;
 
 public record PresentationFrame(long frameId, float partialTick, List<GroupPose> poses,
                                 List<ProceduralDeform> deforms, List<LightState> lights) {
+    private static final java.util.Set<Long> ORPHAN_WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /**
+     * World poses published by the previous {@link #worldPoses()} call. A group whose attachment
+     * parent is briefly absent (a source retired for a frame during a shader/resource reload or a
+     * plot rebuild) composes against this last known parent pose instead of being dropped:
+     * {@link FrozenScene} skips any group without a pose, so dropping it made couplers and doors
+     * blink out and back on every frame the parent missed.
+     */
+    private static volatile Map<Long, Pose> lastWorldPoses = Map.of();
+
+    public static void clearPoseCache() {
+        lastWorldPoses = Map.of();
+        ORPHAN_WARNED.clear();
+    }
+
     public PresentationFrame {
         if (!(partialTick >= 0 && partialTick <= 1)) throw new IllegalArgumentException("partialTick");
         poses = List.copyOf(poses); deforms = List.copyOf(deforms); lights = List.copyOf(lights);
@@ -11,6 +26,7 @@ public record PresentationFrame(long frameId, float partialTick, List<GroupPose>
     public Map<Long,Pose> worldPoses() {
         int n = poses.size();
         if (n == 0) return Map.of();
+        Map<Long,Pose> previous = lastWorldPoses;
         int cap = Math.max(16, (int) (n / 0.75f) + 1);
         Map<Long,Pose> world = new HashMap<>(cap);
         List<GroupPose> attached = null;
@@ -27,7 +43,7 @@ public record PresentationFrame(long frameId, float partialTick, List<GroupPose>
             }
         }
         if (attached == null) {
-            return Collections.unmodifiableMap(world);
+            return publish(world);
         }
         // Fast depth-1 pass (100% of carriage doors & bogeys): zero byId HashMap, zero active HashSet, zero recursion!
         List<GroupPose> deep = null;
@@ -52,19 +68,45 @@ public record PresentationFrame(long frameId, float partialTick, List<GroupPose>
             Set<Long> active = new HashSet<>();
             for (int i = 0, sz = deep.size(); i < sz; i++) {
                 active.clear();
-                resolve(deep.get(i), byId, world, active);
+                resolve(deep.get(i), byId, world, active, previous);
             }
         }
-        return Collections.unmodifiableMap(world);
+        return publish(world);
     }
-    private Pose resolve(GroupPose p, Map<Long,GroupPose> byId, Map<Long,Pose> world, Set<Long> active) {
+
+    private Map<Long,Pose> publish(Map<Long,Pose> world) {
+        Map<Long,Pose> immutable = Collections.unmodifiableMap(world);
+        lastWorldPoses = immutable;
+        return immutable;
+    }
+
+    /**
+     * @return composed pose, or {@code null} only when the parent is absent AND was never seen, so
+     *         no cached pose exists to keep the child in place.
+     */
+    private Pose resolve(GroupPose p, Map<Long,GroupPose> byId, Map<Long,Pose> world, Set<Long> active,
+                         Map<Long,Pose> previous) {
         if (world.containsKey(p.groupId())) return world.get(p.groupId());
         if (!active.add(p.groupId())) throw new IllegalArgumentException("attachment cycle");
         Pose pose = p.localAt(partialTick);
         if (p.attachParentId() != GroupPose.ROOT) {
             var parent = byId.get(p.attachParentId());
-            if (parent == null) throw new IllegalArgumentException("missing parent");
-            pose = resolve(parent,byId,world,active).compose(pose);
+            Pose parentPose;
+            if (parent != null) {
+                parentPose = resolve(parent,byId,world,active,previous);
+            } else {
+                parentPose = previous.get(p.attachParentId());
+                if (parentPose == null) parentPose = world.get(p.attachParentId());
+                if (parentPose == null) {
+                    if (ORPHAN_WARNED.add(p.groupId()))
+                        System.err.println("[hexie-render] orphan group " + p.groupId()
+                                + " parent " + p.attachParentId() + " (no cached parent pose)");
+                    active.remove(p.groupId());
+                    return null;
+                }
+            }
+            if (parentPose == null) { active.remove(p.groupId()); return null; }
+            pose = parentPose.compose(pose);
         }
         active.remove(p.groupId());
         world.put(p.groupId(),pose);

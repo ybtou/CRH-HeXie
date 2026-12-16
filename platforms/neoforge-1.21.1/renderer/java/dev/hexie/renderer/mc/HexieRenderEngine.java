@@ -667,7 +667,47 @@ public final class HexieRenderEngine implements RenderBridge {
             if (resolvedThisPass == 0) break;
         }
         if (remaining > 0) {
-            return frame.worldPoses();
+            // A parent group can be missing for a frame (a source briefly retired during a
+            // shader/resource reload, or a plot/source rebuild). Reuse its last known world pose
+            // so children keep rendering where they were instead of vanishing until the next
+            // interaction forces a re-emit.
+            for (int pass = 0; pass < 4 && remaining > 0; pass++) {
+                int resolvedThisPass = 0;
+                for (int i = 0; i < attachedSz; i++) {
+                    GroupPose p = attachedScratch.get(i);
+                    if (p == null) continue;
+                    Pose parentPose = world.get(p.attachParentId());
+                    if (parentPose == null) {
+                        CachedWorldPoseEntry parentEntry = persistentWorldPoseEntries.get(p.attachParentId());
+                        if (parentEntry == null || parentEntry.composed == null) continue;
+                        parentPose = parentEntry.composed;
+                    }
+                    attachedScratch.set(i, null);
+                    remaining--;
+                    resolvedThisPass++;
+                    Pose local = p.localAt(pt);
+                    Pose composed = parentPose.compose(local);
+                    CachedWorldPoseEntry entry = persistentWorldPoseEntries.get(p.groupId());
+                    if (entry == null) {
+                        entry = new CachedWorldPoseEntry();
+                        persistentWorldPoseEntries.put(p.groupId(), entry);
+                    }
+                    entry.lastParent = parentPose;
+                    entry.lastLocal = local;
+                    entry.composed = composed;
+                    world.put(p.groupId(), composed);
+                }
+                if (resolvedThisPass == 0) break;
+            }
+            // Truly orphaned groups keep their cached pose instead of dropping out of the frame.
+            for (int i = 0; i < attachedSz; i++) {
+                GroupPose p = attachedScratch.get(i);
+                if (p == null) continue;
+                CachedWorldPoseEntry entry = persistentWorldPoseEntries.get(p.groupId());
+                if (entry != null && entry.composed != null) {
+                    world.put(p.groupId(), entry.composed);
+                }
+            }
         }
         if (persistentWorldPoseEntries.size() > attachedSz * 2 + 128) {
             var it = persistentWorldPoseEntries.long2ObjectEntrySet().fastIterator();
@@ -813,6 +853,7 @@ public final class HexieRenderEngine implements RenderBridge {
         sections.clear();
         sectionsSnapshot = Map.of();
         persistentWorldPoseEntries.clear();
+        PresentationFrame.clearPoseCache();
         worldPoseBufA.clear();
         worldPoseBufB.clear();
         sectionsVersion++;

@@ -21,6 +21,8 @@ import willow.train.hexie.base.collision.SupportFrame;
 import willow.train.hexie.base.space.BlockStateData;
 import willow.train.hexie.base.spatial.model.*;
 import willow.train.hexie.mc.neoforge1211.base.HexieSeatEntity;
+import willow.train.hexie.mc.neoforge1211.compat.SableCompatHooks;
+import willow.train.hexie.mc.neoforge1211.compat.SableCompatHooks.ClientPlotSnapshot;
 import willow.train.hexie.mc.neoforge1211.base.VehicleConfig;
 import willow.train.hexie.mc.neoforge1211.mixin.CameraAccessor;
 import willow.train.hexie.mc.neoforge1211.traincontrol.NeoForgeCabClientController;
@@ -88,22 +90,29 @@ public final class CarriageCamera {
     private static Quat track(float partial) {
         Player player = Minecraft.getInstance().player;
         UUID nextCarId = isViewer(player) ? ClientCarriagePhysicsController.mountedOrStandingCarriageId(player) : null;
-        if (nextCarId == null) { clearTrack(); return null; }
-        Optional<RenderPose> presPoseOpt = NeoForgeConsistClientBridge.interpolatedRenderPose(nextCarId, partial);
-        if (presPoseOpt.isEmpty()) {
-            if (player == rider && nextCarId.equals(vehicleCarriageId)
+        Quat sableRotation = nextCarId == null && isViewer(player) ? sablePlotRotation(player, partial) : null;
+        if (nextCarId == null && sableRotation == null) { clearTrack(); return null; }
+        Optional<RenderPose> presPoseOpt = nextCarId == null ? Optional.empty()
+                : NeoForgeConsistClientBridge.interpolatedRenderPose(nextCarId, partial);
+        if (presPoseOpt.isEmpty() && sableRotation == null) {
+            if (player == rider && java.util.Objects.equals(nextCarId, vehicleCarriageId)
                     && NeoForgeConsistClientBridge.isActiveMotionCarriage(nextCarId)) return lastRotation;
             clearTrack();
             return null;
         }
 
-        willow.train.hexie.base.math.Quat presRot = presPoseOpt.get().rotation().normalize();
-        willow.train.hexie.base.math.Quat baseRot = NeoForgeConsistClientBridge.interpolatedBaseRenderPose(nextCarId, partial)
-                .map(rp -> rp.rotation().normalize()).orElse(presRot);
-        double camIntensity = VehicleConfig.SPEC.isLoaded() ? VehicleConfig.HUNTING_CAMERA_INTENSITY.get() : 0.65;
-        willow.train.hexie.base.math.Quat blended = baseRot.slerp(presRot, camIntensity);
+        willow.train.hexie.base.math.Quat blended;
+        if (sableRotation != null) {
+            blended = new willow.train.hexie.base.math.Quat(sableRotation.x(), sableRotation.y(), sableRotation.z(), sableRotation.w()).normalize();
+        } else {
+            willow.train.hexie.base.math.Quat presRot = presPoseOpt.get().rotation().normalize();
+            willow.train.hexie.base.math.Quat baseRot = NeoForgeConsistClientBridge.interpolatedBaseRenderPose(nextCarId, partial)
+                    .map(rp -> rp.rotation().normalize()).orElse(presRot);
+            double camIntensity = VehicleConfig.SPEC.isLoaded() ? VehicleConfig.HUNTING_CAMERA_INTENSITY.get() : 0.65;
+            blended = baseRot.slerp(presRot, camIntensity);
+        }
         Quat rotation = new Quat(blended.x(), blended.y(), blended.z(), blended.w());
-        if (player != rider || !nextCarId.equals(vehicleCarriageId) || facing == null
+        if (player != rider || !java.util.Objects.equals(nextCarId, vehicleCarriageId) || facing == null
                 || Math.abs(player.getYRot() - facing.yawDeg()) > 1e-4f
                 || Math.abs(player.getXRot() - facing.pitchDeg()) > 1e-4f) {
             LOOK.start(rotation, player.getYRot(), player.getXRot());
@@ -127,6 +136,27 @@ public final class CarriageCamera {
         return rotation;
     }
 
+    /**
+     * Sable physics plots have no carriage id, so the consist-camera chain is empty there. Use the
+     * plot's rendered rotation as the carriage-local look basis when the seated viewer is inside one.
+     */
+    private static Quat sablePlotRotation(Player player, float partial) {
+        if (!(player.getVehicle() instanceof HexieSeatEntity)) return null;
+        Vec3 eye = player.getEyePosition(partial);
+        net.minecraft.world.level.Level level = player.level();
+        java.util.List<ClientPlotSnapshot> plots = new java.util.ArrayList<>();
+        SableCompatHooks.collectActiveClientPlots(level, partial, plots);
+        net.minecraft.world.phys.Vec3 storage = SableCompatHooks.render(level, player.blockPosition(), partial)
+                .toStorage(eye);
+        for (ClientPlotSnapshot plot : plots) {
+            if (storage.x < plot.minX() || storage.x > plot.maxX() + 1
+                    || storage.y < plot.minY() || storage.y > plot.maxY() + 1
+                    || storage.z < plot.minZ() || storage.z > plot.maxZ() + 1) continue;
+            willow.train.hexie.base.math.Quat q = plot.worldPoseAtOrigin().rotation().normalize();
+            return new Quat(q.x(), q.y(), q.z(), q.w());
+        }
+        return null;
+    }
     private static void clearTrack() {
         lastRotation = null;
         lastCabEye = null;

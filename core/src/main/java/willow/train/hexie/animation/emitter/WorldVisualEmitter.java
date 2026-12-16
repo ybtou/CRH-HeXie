@@ -64,9 +64,10 @@ public final class WorldVisualEmitter {
         float previousOffset, offset;
         long tick = Long.MIN_VALUE;
 
-        Animated(Cell c, BlockStateData state) {
+        Animated(Cell c, BlockStateData state, boolean emitStaticCouplerBase) {
             id = UUID.nameUUIDFromBytes(("world:" + c.x() + ":" + c.y() + ":" + c.z())
                     .getBytes(StandardCharsets.UTF_8));
+            emitter.setEmitStaticCouplerBase(emitStaticCouplerBase);
             cells = Map.of(c, state);
             offset = previousOffset = state.booleanProperty("open", false)
                     ? ElectricFenceDoorEmitter.MAX_OFFSET : 0f;
@@ -83,6 +84,7 @@ public final class WorldVisualEmitter {
     private final AssetAvailability assets;
     private final PartTriangleSource triangles;
     private final MountedDisplayLayoutLookup layouts;
+    private final boolean sablePlot;
     private boolean hadAnimatedWorldBlocks;
     private boolean fenceMeshSubmitted;
     private long gameTick;
@@ -114,6 +116,7 @@ public final class WorldVisualEmitter {
         this.layouts = layouts;
         this.staticSourceId = staticSourceId != null ? staticSourceId : RenderSubmission.SOURCE_WORLD;
         this.animSourceId = animSourceId != null ? animSourceId : RenderSubmission.SOURCE_WORLD_ANIM;
+        this.sablePlot = this.staticSourceId.startsWith("sable_plot_");
         this.worldAnimBuilder = RenderSubmission.builder(this.animSourceId, 0L, 1.0f);
     }
 
@@ -257,7 +260,7 @@ public final class WorldVisualEmitter {
             seen.add(c);
             Animated a = active.get(c);
             if (a == null || !a.cells.get(c).blockId().equals(b.blockId())) {
-                a = new Animated(c, b);
+                a = new Animated(c, b, sablePlot);
                 active.put(c, a);
             } else if (!a.cells.get(c).equals(b)) {
                 a.cells = Map.of(c, b);
@@ -359,7 +362,7 @@ public final class WorldVisualEmitter {
             visibleActive.add(c);
             Animated a = active.get(c);
             if (a == null || !a.cells.get(c).blockId().equals(b.blockId())) {
-                a = new Animated(c, b);
+                a = new Animated(c, b, sablePlot);
                 active.put(c, a);
             } else if (!a.cells.get(c).equals(b)) {
                 a.cells = Map.of(c, b);
@@ -576,6 +579,18 @@ public final class WorldVisualEmitter {
      * renderer's {@code GroupPose.localAt(partialTick)} performs all 120-240 FPS display interpolation
      * with ZERO per-render-frame {@code :core} emission.
      */
+    /**
+     * Drops the animation signature cache so the next {@link #emitAnimatedWorldTick} re-emits the
+     * current groups even when nothing changed. The Sable plot bridge clears its cached submission
+     * when a scan sees changed cells; without this the signature gate keeps returning empty and the
+     * whole anim source is submitted empty, hiding doors and couplers until the next state change.
+     */
+    public void invalidateAnimSignatures() {
+        lastAnimStructureValid = false;
+        lastAnimHadInterp = false;
+        lastAnimGroupCount = 0;
+    }
+
     public Optional<RenderSubmission> emitAnimatedWorldTick(long tickId, Vec camera) {
         if (visibleActive.isEmpty() && !hadAnimatedWorldBlocks) return Optional.empty();
         worldAnimBuilder.reset(tickId, 1.0f);

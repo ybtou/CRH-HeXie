@@ -14,7 +14,7 @@ public final class DoorKinematics {
 
     // ---- CRH1A two-stage plug door (verbatim from CRH1DoorGeometry.java) ----
 
-    public static final int CRH1_ANIMATION_TICKS = 5 * 20;
+    public static final int CRH1_ANIMATION_TICKS = 3 * 20;
     public static final float CRH1_UNPLUG_PHASE = 0.25f;
     public static final double CRH1_OUTWARD_TRAVEL = 1.0 / 16.0;
     public static final double CRH1_SOUTH_TRAVEL = 20.0 / 16.0;
@@ -52,7 +52,7 @@ public final class DoorKinematics {
     public static final double CRH2_CAB_HINGE_TOWARD_REFERENCE = 2.0 / 16.0;
     public static final float CRH2_CAB_OPEN_DEGREES = 90.0f;
     public static final float CRH2_ANIMATION_SPEED = 0.15f;
-    public static final int CRH2_ANIMATION_TICKS = 5 * 20;
+    public static final int CRH2_ANIMATION_TICKS = 3 * 20;
     public static final double CRH2_PASSENGER_OPENING_WIDTH = 12.1 / 16.0;
     public static final double CRH2_SLIDE_TRAVEL = CRH2_PASSENGER_OPENING_WIDTH - 0.1;
 
@@ -130,7 +130,7 @@ public final class DoorKinematics {
     }
 
     /**
-     * Exact per-tick door advancement unifying discrete 100-tick EMU doors ({@code CRH1DoorMovement},
+     * Exact per-tick door advancement unifying discrete 60-tick EMU doors ({@code CRH1DoorMovement},
      * {@code CRH2DoorMovement}) with continuous linear doors ({@code CustomRenderedDoorEntity},
      * {@code OBJRenderableEndFaceEntity}, {@code CouplerBlockEntityBase}).
      */
@@ -163,7 +163,7 @@ public final class DoorKinematics {
         if (blockPath == null) return 0.15f;
         if (blockPath.equals("crh1a_psg_door") || blockPath.equals("crh2a_passenger_door")
                 || blockPath.equals("crh2a_passenger_door_wide")) {
-            return 1.0f / CRH1_ANIMATION_TICKS; // 0.01f (100 ticks / 5s)
+            return 1.0f / CRH1_ANIMATION_TICKS; // 60 ticks / 3s
         }
         if (blockPath.equals("carriage25g_endface_dc600")) {
             return 0.10f; // CouplerBlockEntityBase coverProgress step

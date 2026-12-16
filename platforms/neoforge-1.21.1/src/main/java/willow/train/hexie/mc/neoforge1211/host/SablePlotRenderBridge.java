@@ -313,6 +313,10 @@ final class SablePlotRenderBridge {
             plot.shellOwners = nextShells.isEmpty() ? Map.of() : nextShells;
             plot.cachedStaticSub = null;
             plot.cachedAnimSub = null;
+            // The emitter's signature gate must be invalidated too: clearing cachedAnimSub alone
+            // leaves emitAnimatedWorldTick() returning empty (signature unchanged), so the whole
+            // anim source gets submitted empty and doors/couplers vanish until the next state change.
+            plot.emitter.invalidateAnimSignatures();
             plot.lastContentSig = Long.MIN_VALUE;
         }
         return changed;
