@@ -4,112 +4,58 @@ import java.util.*;
 
 public record PresentationFrame(long frameId, float partialTick, List<GroupPose> poses,
                                 List<ProceduralDeform> deforms, List<LightState> lights) {
-    private static final java.util.Set<Long> ORPHAN_WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /**
-     * World poses published by the previous {@link #worldPoses()} call. A group whose attachment
-     * parent is briefly absent (a source retired for a frame during a shader/resource reload or a
-     * plot rebuild) composes against this last known parent pose instead of being dropped:
-     * {@link FrozenScene} skips any group without a pose, so dropping it made couplers and doors
-     * blink out and back on every frame the parent missed.
-     */
-    private static volatile Map<Long, Pose> lastWorldPoses = Map.of();
-
-    public static void clearPoseCache() {
-        lastWorldPoses = Map.of();
-        ORPHAN_WARNED.clear();
-    }
-
     public PresentationFrame {
         if (!(partialTick >= 0 && partialTick <= 1)) throw new IllegalArgumentException("partialTick");
-        poses = List.copyOf(poses); deforms = List.copyOf(deforms); lights = List.copyOf(lights);
-    }
-    public Map<Long,Pose> worldPoses() {
-        int n = poses.size();
-        if (n == 0) return Map.of();
-        Map<Long,Pose> previous = lastWorldPoses;
-        int cap = Math.max(16, (int) (n / 0.75f) + 1);
-        Map<Long,Pose> world = new HashMap<>(cap);
-        List<GroupPose> attached = null;
-        for (int i = 0; i < n; i++) {
-            var p = poses.get(i);
-            long gid = p.groupId();
-            if (gid == GroupPose.ROOT) throw new IllegalArgumentException("invalid group");
-            if (p.attachParentId() == GroupPose.ROOT) {
-                if (world.put(gid, p.localAt(partialTick)) != null)
-                    throw new IllegalArgumentException("invalid group");
-            } else {
-                if (attached == null) attached = new ArrayList<>();
-                attached.add(p);
-            }
-        }
-        if (attached == null) {
-            return publish(world);
-        }
-        // Fast depth-1 pass (100% of carriage doors & bogeys): zero byId HashMap, zero active HashSet, zero recursion!
-        List<GroupPose> deep = null;
-        for (int i = 0, sz = attached.size(); i < sz; i++) {
-            var p = attached.get(i);
-            Pose parentPose = world.get(p.attachParentId());
-            if (parentPose != null) {
-                if (world.put(p.groupId(), parentPose.compose(p.localAt(partialTick))) != null)
-                    throw new IllegalArgumentException("invalid group");
-            } else {
-                if (deep == null) deep = new ArrayList<>();
-                deep.add(p);
-            }
-        }
-        if (deep != null) {
-            Map<Long,GroupPose> byId = new HashMap<>(cap);
-            for (int i = 0; i < n; i++) {
-                var p = poses.get(i);
-                if (byId.put(p.groupId(), p) != null)
-                    throw new IllegalArgumentException("invalid group");
-            }
-            Set<Long> active = new HashSet<>();
-            for (int i = 0, sz = deep.size(); i < sz; i++) {
-                active.clear();
-                resolve(deep.get(i), byId, world, active, previous);
-            }
-        }
-        return publish(world);
+        poses = List.copyOf(poses);
+        deforms = List.copyOf(deforms);
+        lights = List.copyOf(lights);
     }
 
-    private Map<Long,Pose> publish(Map<Long,Pose> world) {
-        Map<Long,Pose> immutable = Collections.unmodifiableMap(world);
-        lastWorldPoses = immutable;
-        return immutable;
-    }
-
-    /**
-     * @return composed pose, or {@code null} only when the parent is absent AND was never seen, so
-     *         no cached pose exists to keep the child in place.
-     */
-    private Pose resolve(GroupPose p, Map<Long,GroupPose> byId, Map<Long,Pose> world, Set<Long> active,
-                         Map<Long,Pose> previous) {
-        if (world.containsKey(p.groupId())) return world.get(p.groupId());
-        if (!active.add(p.groupId())) throw new IllegalArgumentException("attachment cycle");
-        Pose pose = p.localAt(partialTick);
-        if (p.attachParentId() != GroupPose.ROOT) {
-            var parent = byId.get(p.attachParentId());
-            Pose parentPose;
+    /** Resolve an offline frame strictly. Incomplete attachment chains invalidate this scene. */
+    public Map<Long, Pose> worldPoses() {
+        if (poses.isEmpty()) return Map.of();
+        Map<Long, Pose> world = HashMap.newHashMap(poses.size());
+        Map<Long, GroupPose> pending = null;
+        for (var group : poses) {
+            long id = group.groupId();
+            if (id == GroupPose.ROOT || world.containsKey(id)) throw new IllegalArgumentException("invalid group");
+            if (group.attachParentId() == GroupPose.ROOT) {
+                world.put(id, group.localAt(partialTick));
+                continue;
+            }
+            Pose parent = world.get(group.attachParentId());
             if (parent != null) {
-                parentPose = resolve(parent,byId,world,active,previous);
+                world.put(id, parent.compose(group.localAt(partialTick)));
             } else {
-                parentPose = previous.get(p.attachParentId());
-                if (parentPose == null) parentPose = world.get(p.attachParentId());
-                if (parentPose == null) {
-                    if (ORPHAN_WARNED.add(p.groupId()))
-                        System.err.println("[hexie-render] orphan group " + p.groupId()
-                                + " parent " + p.attachParentId() + " (no cached parent pose)");
-                    active.remove(p.groupId());
-                    return null;
-                }
+                // Reserve this id even when the parent appears later in the submission.
+                world.put(id, null);
+                if (pending == null) pending = new HashMap<>();
+                pending.put(id, group);
             }
-            if (parentPose == null) { active.remove(p.groupId()); return null; }
-            pose = parentPose.compose(pose);
         }
-        active.remove(p.groupId());
-        world.put(p.groupId(),pose);
-        return pose;
+        if (pending != null) resolvePending(world, pending);
+        return Collections.unmodifiableMap(world);
+    }
+
+    private void resolvePending(Map<Long, Pose> world, Map<Long, GroupPose> pending) {
+        Deque<GroupPose> chain = new ArrayDeque<>();
+        for (var group : poses) {
+            long id = group.groupId();
+            Pose base;
+            while ((base = world.get(id)) == null) {
+                GroupPose next = pending.remove(id);
+                if (next == null) {
+                    throw new IllegalArgumentException(world.containsKey(id) ? "attachment cycle" : "missing parent");
+                }
+                chain.push(next);
+                id = next.attachParentId();
+            }
+            while (!chain.isEmpty()) {
+                GroupPose child = chain.pop();
+                base = base.compose(child.localAt(partialTick));
+                world.put(child.groupId(), base);
+            }
+            if (pending.isEmpty()) return;
+        }
     }
 }
