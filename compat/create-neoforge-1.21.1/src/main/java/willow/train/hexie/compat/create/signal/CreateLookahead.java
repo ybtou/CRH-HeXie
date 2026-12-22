@@ -1,9 +1,10 @@
 package willow.train.hexie.compat.create.signal;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import willow.train.hexie.compat.create.track.CreateTrackGraphBridge;
@@ -14,23 +15,26 @@ import willow.train.hexie.track.graph.TrackNetwork;
 final class CreateLookahead {
     record Leg(DirectedEdge edge, double start, double length, boolean hasPoints) {}
 
-    private record Version(String dimension, TrackNetwork network, long generation, long topology, int steer) {}
+    private record Version(String dimension, TrackNetwork network, long connections, int steer) {}
     private static final Map<UUID, CreateLookahead> CACHE = new ConcurrentHashMap<>();
 
     private final Version version;
     private final DirectedEdge tail;
-    private final Map<Long, Leg> path = new LinkedHashMap<>();
+    private final Long2ObjectLinkedOpenHashMap<Leg> path = new Long2ObjectLinkedOpenHashMap<>();
     private final List<Leg> points = new ArrayList<>();
     private double length;
     private boolean reachedEnd;
+
+    static void invalidate(Set<String> dimensions) {
+        CACHE.values().removeIf(preview -> dimensions.contains(preview.version.dimension()));
+    }
 
     static void clear() { CACHE.clear(); }
     static void forget(UUID train) { CACHE.remove(train); }
 
     static CreateLookahead from(UUID train, String dimension, TrackNetwork network,
                                 DirectedEdge tail, int steer, double range) {
-        var version = new Version(dimension, network, CreateTrackGraphBridge.syncGeneration(),
-                network.topologyRevision(), steer);
+        var version = new Version(dimension, network, network.connectionRevision(), steer);
         var old = CACHE.get(train);
         if (old != null && !old.version.equals(version)) old = null;
         if (old != null && old.tail.equals(tail) && (old.reachedEnd || old.length >= range)) return old;

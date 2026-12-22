@@ -3,8 +3,6 @@ package willow.train.hexie.compat.create.signal;
 import com.simibubi.create.Create;
 import com.simibubi.create.content.trains.GlobalRailwayManager;
 import com.simibubi.create.content.trains.entity.TravellingPoint;
-import com.simibubi.create.content.trains.graph.EdgePointType;
-import com.simibubi.create.content.trains.graph.TrackGraph;
 import com.simibubi.create.content.trains.graph.TrackNode;
 import com.simibubi.create.content.trains.schedule.Schedule;
 import com.simibubi.create.content.trains.schedule.destination.DestinationInstruction;
@@ -16,13 +14,13 @@ import com.simibubi.create.content.trains.station.GlobalStation;
 import willow.train.hexie.compat.create.shadow.CreateShadowTrainManager;
 import willow.train.hexie.compat.create.shadow.CreateWaypointSupport;
 import willow.train.hexie.compat.create.shadow.HexieShadowTrain;
+import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,22 +38,18 @@ import net.neoforged.neoforge.server.ServerLifecycleHooks;
 import willow.train.hexie.compat.create.blocks.CreateSignalAspects;
 import willow.train.hexie.compat.create.railx.RailxCompat;
 import willow.train.hexie.compat.create.shadow.RailwaysCompat;
+import willow.train.hexie.compat.create.track.CreateTrackChanges;
 import willow.train.hexie.compat.create.track.CreateTrackGraphBridge;
 import willow.train.hexie.compat.create.track.CreateTrackGraphBridge.CreateEdgeRef;
 import willow.train.hexie.mc.neoforge1211.traincontrol.NeoForgeCabBridge;
 import willow.train.hexie.mc.neoforge1211.world.NeoForgeHexieServerState;
 import willow.train.hexie.running.dynamics.RouteBinding;
+import willow.train.hexie.running.kinematics.VehicleConstraintSolver.Solution;
 import willow.train.hexie.running.runtime.TrainSimulationWorld;
 import willow.train.hexie.track.engine.DirectedEdge;
 import willow.train.hexie.track.engine.Direction;
-import willow.train.hexie.track.engine.Id;
-import willow.train.hexie.track.engine.SignalAnchor;
-import willow.train.hexie.track.graph.TrackNetwork;
-import willow.train.hexie.track.graph.TrackDirectorySync;
 import willow.train.hexie.track.spi.SignalAnchorFeed;
 import willow.train.hexie.track.spi.StationDirectoryFeed;
-import willow.train.hexie.track.spi.StationDirectoryFeed.DoorSide;
-import willow.train.hexie.track.spi.StationDirectoryFeed.StationAnchor;
 import willow.train.hexie.traincontrol.cab.CtcsProfile;
 import willow.train.hexie.traincontrol.cab.DmiState;
 import willow.train.hexie.traincontrol.cab.StationStopControl;
@@ -73,25 +67,18 @@ import willow.train.hexie.traincontrol.spi.ExternalDispatchFeed;
  * no Create edges, allowing HeXie's default {@code Z1SignalRouteObserver} to run untouched.</p>
  */
 public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
-    private static final Id CREATE_SIGNAL_SYSTEM_ID = new Id("create", "signal");
-    private static final long SIGNAL_ID_TAG_MASK = 0xFF00_0000_0000_0000L;
-    private static final long CREATE_SIGNAL_ANCHOR_TAG = 0x7A00_0000_0000_0000L;
-    private static final long SIGNAL_SEED = 0x9E37_79B9_7F4A_7C15L ^ 0x4352_4541_5445_5347L;
-
-    private static final int DIGEST_CHECK_INTERVAL_TICKS = 20;
+    private static final int POINT_BATCH_TICKS = 20;
     private static final double MAX_LOOKAHEAD_METERS = 16000.0;
 
     private static final CreateSignalDispatchBridge INSTANCE = new CreateSignalDispatchBridge();
     private static final AtomicBoolean REGISTERED = new AtomicBoolean(false);
 
-    private static final Map<String, TrackDirectorySync> DIRECTORIES = new ConcurrentHashMap<>();
 
     private static final Map<UUID, Long> LAST_WAYSIDE_PUBLISH_SIG = new ConcurrentHashMap<>();
 
     private static int tickCounter = 0;
     private static long lastTrackSyncGen = Long.MIN_VALUE;
-    private static int lastRailwaysVersion = Integer.MIN_VALUE;
-    private static long lastPointsDigest = Long.MIN_VALUE;
+    private static long previewRevision;
 
     private record AheadSignal(
             String id,
@@ -131,8 +118,9 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         var entering = forward ? ref.to() : ref.from();
         var leaving = forward ? ref.from() : ref.to();
         double nearest = Double.POSITIVE_INFINITY;
+        var curve = CreatePointDirectory.curveTable(dimension, edge.edgeId(), ref);
         for (TrackEdgePoint point : points) {
-            double s = pointArcLengthOnHexieEdge(ref, length, point);
+            double s = CreatePointDirectory.pointArcLengthOnHexieEdge(ref, length, curve, point);
             double distance = forward ? s : length - s;
             if (distance < from - 1e-7 || distance > to || distance >= nearest) continue;
             if (RailwaysCompat.buffer(point)
@@ -149,7 +137,7 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         return new AheadSignal("railways:buffer/" + point.id, point.id, false, distance, true, false);
     }
 
-    /** Registers Create signal/station periodic sync and installs this {@link ExternalDispatchFeed} (idempotent). */
+    /** Registers Create signal/station change handling and installs this {@link ExternalDispatchFeed} (idempotent). */
     public static void register() {
         if (!REGISTERED.compareAndSet(false, true)) {
             return;
@@ -160,68 +148,22 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
     }
 
     private static void onServerTickPost(ServerTickEvent.Post event) {
-        GlobalRailwayManager railways = Create.RAILWAYS;
-        if (railways == null || railways.trackNetworks == null) {
-            return;
-        }
         tickCounter++;
         long trackGen = CreateTrackGraphBridge.syncGeneration();
-        int railwaysVer = railways.version;
-        boolean fastChanged = trackGen != lastTrackSyncGen || railwaysVer != lastRailwaysVersion;
-        if (!fastChanged && lastPointsDigest != Long.MIN_VALUE && (tickCounter % DIGEST_CHECK_INTERVAL_TICKS) != 0) {
-            return;
+        if (trackGen != lastTrackSyncGen || tickCounter % POINT_BATCH_TICKS == 0) {
+            CreatePointDirectory.sync(CreateTrackChanges.takePointGraphs(), CreateTrackChanges::previewChanged);
+            lastTrackSyncGen = trackGen;
         }
-        long digest = computePointsDigest(railways);
-        if (!fastChanged && digest == lastPointsDigest) {
-            return;
+        for (String dim : CreateTrackChanges.takeSwitchDimensions()) {
+            var network = NeoForgeHexieServerState.trackNetwork(dim);
+            if (network != null) network.invalidateConnections();
         }
-        if (digest != lastPointsDigest) {
-            // The sparse lookahead skips edges that had no points when the chain was built.
-            CreateLookahead.clear();
+        var changed = CreateTrackChanges.takePreviewDimensions();
+        if (!changed.isEmpty()) {
+            CreateLookahead.invalidate(changed);
+            // Native waypoint searches can cross portals, unlike the manual single-level preview.
+            previewRevision++;
         }
-        lastTrackSyncGen = trackGen;
-        lastRailwaysVersion = railwaysVer;
-        lastPointsDigest = digest;
-        syncAllDimensions(event.getServer());
-    }
-
-    private static long computePointsDigest(GlobalRailwayManager railways) {
-        long h = 1469598103934665603L;
-        for (TrackGraph graph : railways.trackNetworks.values()) {
-            if (graph == null || graph.isEmpty()) continue;
-            // A rename, a move or a change of facing need not change either point count.
-            long graphHash = mix64(graph.id.getMostSignificantBits()) ^ graph.id.getLeastSignificantBits();
-            for (SignalBoundary signal : graph.getPoints(EdgePointType.SIGNAL)) {
-                if (signal == null) continue;
-                int sides = (signal.blockEntities.getFirst().isEmpty() ? 0 : 1)
-                        | (signal.blockEntities.getSecond().isEmpty() ? 0 : 2);
-                graphHash += mix64(pointDigest(signal) ^ sides);
-            }
-            for (GlobalStation station : graph.getPoints(EdgePointType.STATION)) {
-                if (station == null) continue;
-                long name = 17;
-                if (station.name != null) {
-                    for (int i = 0; i < station.name.length(); i++) name = name * 1099511628211L ^ station.name.charAt(i);
-                }
-                graphHash += mix64(pointDigest(station) ^ name);
-            }
-            h += mix64(graphHash);
-        }
-        return h;
-    }
-
-    private static long pointDigest(TrackEdgePoint point) {
-        long h = Double.doubleToLongBits(point.position);
-        if (point.id != null) {
-            h = mix64(h ^ point.id.getMostSignificantBits());
-            h = mix64(h ^ point.id.getLeastSignificantBits());
-        }
-        if (point.edgeLocation != null) {
-            for (var node : point.edgeLocation) {
-                h = mix64(h ^ (node == null ? 0L : CreateTrackGraphBridge.nodeId(node)));
-            }
-        }
-        return h;
     }
 
     /** Drop per-train lookahead and lamp observations as soon as a consist disappears. */
@@ -236,90 +178,13 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
     }
 
     private static void onServerStopping(ServerStoppingEvent event) {
-        DIRECTORIES.clear();
+        CreatePointDirectory.clear();
+        TRAFFIC.clear();
         CreateLookahead.clear();
         LAST_WAYSIDE_PUBLISH_SIG.clear();
         tickCounter = 0;
         lastTrackSyncGen = Long.MIN_VALUE;
-        lastRailwaysVersion = Integer.MIN_VALUE;
-        lastPointsDigest = Long.MIN_VALUE;
-    }
-
-    private static void syncAllDimensions(MinecraftServer server) {
-        GlobalRailwayManager railways = Create.RAILWAYS;
-        if (server == null || railways == null || railways.trackNetworks == null) {
-            return;
-        }
-        Map<String, Map<Long, SignalAnchor>> desiredSignals = new LinkedHashMap<>();
-        Map<String, Map<String, StationAnchor>> desiredStations = new LinkedHashMap<>();
-        for (ServerLevel level : server.getAllLevels()) {
-            String dim = level.dimension().location().toString();
-            desiredSignals.put(dim, new LinkedHashMap<>());
-            desiredStations.put(dim, new LinkedHashMap<>());
-        }
-        if (desiredSignals.isEmpty()) return;
-
-        for (TrackGraph graph : railways.trackNetworks.values()) {
-            if (graph == null || graph.isEmpty()) {
-                continue;
-            }
-            collectSignals(graph, desiredSignals);
-            collectStations(graph, desiredStations);
-        }
-
-        for (String dim : desiredSignals.keySet()) {
-            TrackNetwork network = NeoForgeHexieServerState.trackNetwork(dim);
-            if (network == null) continue;
-            TrackDirectorySync directory = DIRECTORIES.computeIfAbsent(dim, k -> new TrackDirectorySync());
-            directory.signals(network, desiredSignals.get(dim), id -> {});
-            directory.stations(network, desiredStations.get(dim));
-        }
-    }
-
-    private record LocatedPoint(String dimension, long edgeId, CreateEdgeRef ref, double arcM) {}
-
-    private static LocatedPoint locatePoint(TrackGraph graph, TrackEdgePoint point, Set<String> dimensions) {
-        if (point == null || point.edgeLocation == null) return null;
-        TrackNode a = graph.locateNode(point.edgeLocation.getFirst());
-        TrackNode b = graph.locateNode(point.edgeLocation.getSecond());
-        if (a == null || b == null) return null;
-        var dimension = a.getLocation().getDimension();
-        if (dimension == null || !dimension.equals(b.getLocation().getDimension())) return null;
-        String dim = dimension.location().toString();
-        if (!dimensions.contains(dim)) return null;
-
-        long id = CreateTrackGraphBridge.edgeId(dim, a.getLocation(), b.getLocation());
-        CreateEdgeRef ref = CreateTrackGraphBridge.lookupEdge(dim, id).orElse(null);
-        if (ref == null) return null;
-        return new LocatedPoint(dim, id, ref, pointArcLengthOnHexieEdge(dim, id, ref, point));
-    }
-
-    private static void collectSignals(TrackGraph graph, Map<String, Map<Long, SignalAnchor>> desiredSignals) {
-        for (SignalBoundary signal : graph.getPoints(EdgePointType.SIGNAL)) {
-            LocatedPoint point = locatePoint(graph, signal, desiredSignals.keySet());
-            if (point == null) continue;
-            Map<Long, SignalAnchor> out = desiredSignals.get(point.dimension());
-            if (signal.canNavigateVia(point.ref().to())) addSignal(out, point, signal.id, Direction.FORWARD);
-            if (signal.canNavigateVia(point.ref().from())) addSignal(out, point, signal.id, Direction.BACKWARD);
-        }
-    }
-
-    private static void addSignal(Map<Long, SignalAnchor> out, LocatedPoint point, UUID signal, Direction facing) {
-        long id = packSignalAnchorId(signal, facing);
-        out.put(id, new SignalAnchor(id, CREATE_SIGNAL_SYSTEM_ID, point.edgeId(), point.arcM(), facing));
-    }
-
-    private static void collectStations(TrackGraph graph, Map<String, Map<String, StationAnchor>> desiredStations) {
-        for (GlobalStation station : graph.getPoints(EdgePointType.STATION)) {
-            if (station == null || station.id == null) continue;
-            LocatedPoint point = locatePoint(graph, station, desiredStations.keySet());
-            if (point == null) continue;
-            Direction facing = station.isPrimary(point.ref().to()) ? Direction.FORWARD : Direction.BACKWARD;
-            String stationId = "create:" + station.id;
-            double sM = point.arcM();
-            desiredStations.get(point.dimension()).put(stationId, new StationAnchor(
-                    stationId, station.name, "", Set.of(), point.edgeId(), sM, sM, sM, facing, DoorSide.BOTH));
-        }
+        previewRevision = 0L;
     }
 
     /** The bound route and its extension share one ordering and stopping rule. */
@@ -329,7 +194,7 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         private final String dimension;
         private final GlobalRailwayManager railways;
         private final UUID trainId;
-        private final List<Double> wheelDistances = new ArrayList<>();
+        private final DoubleArrayList wheelDistances = new DoubleArrayList();
         private final List<AheadSignal> signals = new ArrayList<>();
         private GlobalStation nearest;
         private double stationDistanceM = Double.POSITIVE_INFINITY;
@@ -342,7 +207,7 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
 
         /** Distances on the bound route and the preview share the leading bogey as their origin. */
         void collect(TrainSimulationWorld.ConsistState state, RouteBinding.Section section,
-                     double head, int step, Map<Long, List<Double>> traffic) {
+                     double head, int step, Long2ObjectOpenHashMap<Wheel> traffic) {
             var binding = state.routeBinding();
             var route = binding.route();
             var edges = binding.edges();
@@ -370,7 +235,7 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         }
 
         private void extend(CreateLookahead preview, double distance, List<DirectedEdge> edges,
-                            RouteBinding.Section section, Map<Long, List<Double>> traffic) {
+                            RouteBinding.Section section, Long2ObjectOpenHashMap<Wheel> traffic) {
             // Stop on the first return to the bound route, including edges without points.
             double limit = MAX_LOOKAHEAD_METERS - distance;
             for (int i = section.first(); i <= section.last(); i++) {
@@ -380,18 +245,20 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
             for (var leg : preview.pointLegs()) {
                 if (leg.start() >= limit || visit(leg.edge(), leg.length(), distance + leg.start(), false)) break;
             }
-            for (var entry : traffic.entrySet()) {
-                var leg = preview.leg(entry.getKey());
+            var wheels = traffic.long2ObjectEntrySet().fastIterator();
+            while (wheels.hasNext()) {
+                var entry = wheels.next();
+                var leg = preview.leg(entry.getLongKey());
                 if (leg != null && leg.start() < limit) {
                     occupy(leg.edge(), leg.length(), distance + leg.start(), entry.getValue());
                 }
             }
         }
 
-        private void occupy(DirectedEdge edge, double length, double start, List<Double> wheels) {
-            if (wheels == null) return;
-            for (double wheel : wheels) {
-                double arc = Math.clamp(wheel, 0.0, length);
+        private void occupy(DirectedEdge edge, double length, double start, Wheel wheels) {
+            for (Wheel wheel = wheels; wheel != null; wheel = wheel.next) {
+                if (trainId.equals(wheel.train)) continue;
+                double arc = Math.clamp(wheel.arc, 0.0, length);
                 double distance = start + (edge.direction() == Direction.FORWARD ? arc : length - arc);
                 if (distance >= -JOINT_EPSILON && distance <= MAX_LOOKAHEAD_METERS) {
                     wheelDistances.add(distance);
@@ -404,7 +271,8 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         private double firstOccupied() {
             double first = signals.getFirst().aheadM() - JOINT_EPSILON;
             double nearest = Double.POSITIVE_INFINITY;
-            for (double distance : wheelDistances) {
+            for (int i = 0; i < wheelDistances.size(); i++) {
+                double distance = wheelDistances.getDouble(i);
                 if (distance >= first) nearest = Math.min(nearest, distance);
             }
             return nearest;
@@ -434,8 +302,9 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
             TrackNode entering = along ? ref.to() : ref.from();
             TrackNode leaving = along ? ref.from() : ref.to();
             int first = signals.size();
+            var curve = CreatePointDirectory.curveTable(dimension, edge.edgeId(), ref);
             for (TrackEdgePoint point : data.getPoints()) {
-                double s = pointArcLengthOnHexieEdge(ref, lengthM, point);
+                double s = CreatePointDirectory.pointArcLengthOnHexieEdge(ref, lengthM, curve, point);
                 double aheadM = startM + (along ? s : lengthM - s);
                 if (onRoute && point instanceof GlobalStation station
                         && Math.abs(aheadM) <= StationStopControl.ARRIVAL_DISTANCE_M
@@ -477,19 +346,16 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         String dim = CreateTrackGraphBridge.normalizeDimension(state.dimensionId());
         HexieShadowTrain shadow = CreateShadowTrainManager.shadowTrain(trainId).orElse(null);
         if (hasNavigation(shadow)) {
-            RouteObservation active = observeShadowNavigation(sim, dim, trainId, shadow, cabDirection);
+            RouteObservation active = observeShadowNavigation(dim, trainId, shadow, cabDirection);
             if (active != null) return active;
         }
 
         RouteScan scan = new RouteScan(dim, Create.RAILWAYS, trainId);
-        scan.collect(state, section, head, cabDirection < 0 ? -1 : 1, traffic(sim, state));
+        scan.collect(state, section, head, cabDirection < 0 ? -1 : 1, traffic(sim, state.dimensionId()));
         var sections = scan.sections();
         publishWaysideAspects(dim, trainId, scan.signals, sections);
 
-        double limit = TrainControl.LINE_SPEED_LIMIT_KMH;
-        if (shadow != null && shadow.runtime.getSchedule() != null && shadow.effectiveThrottle < 0.999) {
-            limit = CreateShadowTrainManager.cachedSpeedLimitKmh(trainId, shadow, sim);
-        }
+        double limit = shadow == null ? TrainControl.LINE_SPEED_LIMIT_KMH : shadow.lineSpeedLimitKmh();
         boolean conflict = shadow != null && shadow.timetableConflict;
         boolean blocked = !sections.isEmpty() && sections.getLast().occupancy() == CtcsControl.Occupancy.BLOCKED;
         String status = conflict ? "Create / 多时刻表冲突" : blocked ? "Create / 前方待信号" : "Create";
@@ -505,20 +371,48 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
                     || train.waypointTransitionActive || train.stationStop.state().waitingForDeparture());
     }
 
-    /** Group other wheels by canonical edge coordinate, independent of each train's travel direction. */
-    private static Map<Long, List<Double>> traffic(
-            TrainSimulationWorld sim, TrainSimulationWorld.ConsistState self) {
-        Map<Long, List<Double>> byEdge = new HashMap<>();
-        for (var other : sim.allRuntimeStates()) {
-            if (other == self || !other.dimensionId().equals(self.dimensionId())) continue;
-            var binding = other.routeBinding();
-            if (binding == null) continue;
-            for (var bogey : other.runtime().placement().bogeyPositions().values()) {
+    private record Wheel(UUID train, double arc, Wheel next) {}
+    private record Placement(UUID train, RouteBinding binding, Solution solution) {}
+
+    // The server reads many cabs between solves. Share the canonical wheel positions,
+    // but exclude the observing train only when following its route. Placement and
+    // route are immutable and can be replaced even within a tick (split or rebind).
+    private static final Map<String, Traffic> TRAFFIC = new HashMap<>();
+
+    private static final class Traffic {
+        final List<Placement> trains = new ArrayList<>();
+        final Long2ObjectOpenHashMap<Wheel> byEdge = new Long2ObjectOpenHashMap<>();
+
+        boolean current(TrainSimulationWorld sim, String dimension) {
+            int i = 0;
+            for (var state : sim.allRuntimeStates()) {
+                if (state.routeBinding() == null || !dimension.equals(state.dimensionId())) continue;
+                if (i == trains.size()) return false;
+                var prior = trains.get(i++);
+                if (!prior.train.equals(state.trainId()) || prior.binding != state.routeBinding()
+                        || prior.solution != state.runtime().placement()) return false;
+            }
+            return i == trains.size();
+        }
+    }
+
+    private static Long2ObjectOpenHashMap<Wheel> traffic(TrainSimulationWorld sim, String dimension) {
+        var previous = TRAFFIC.get(dimension);
+        if (previous != null && previous.current(sim, dimension)) return previous.byEdge;
+        var traffic = new Traffic();
+        for (var state : sim.allRuntimeStates()) {
+            var binding = state.routeBinding();
+            if (binding == null || !dimension.equals(state.dimensionId())) continue;
+            var placement = state.runtime().placement();
+            traffic.trains.add(new Placement(state.trainId(), binding, placement));
+            for (var bogey : placement.bogeyPositions().values()) {
                 var position = binding.locateEdge(bogey.distance());
-                byEdge.computeIfAbsent(position.edgeId(), k -> new ArrayList<>(4)).add(position.edgeArcLengthM());
+                long edge = position.edgeId();
+                traffic.byEdge.put(edge, new Wheel(state.trainId(), position.edgeArcLengthM(), traffic.byEdge.get(edge)));
             }
         }
-        return byEdge;
+        TRAFFIC.put(dimension, traffic);
+        return traffic.byEdge;
     }
 
     /**
@@ -527,12 +421,12 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
      * Never fabricates a station target when no schedule or explicit approach destination is active.
      */
     private static RouteObservation observeShadowNavigation(
-            TrainSimulationWorld sim, String dim, UUID trainId, HexieShadowTrain shadow, int cabDirection) {
+            String dim, UUID trainId, HexieShadowTrain shadow, int cabDirection) {
         Schedule schedule = shadow.runtime.getSchedule();
         var nav = shadow.navigation;
         GlobalStation destination = nav.destination;
         boolean waypoint = CreateWaypointSupport.currentInstruction(shadow);
-        var preview = shadow.waypointPreview(CreateTrackGraphBridge.syncGeneration(), lastPointsDigest);
+        var preview = shadow.waypointPreview(CreateTrackGraphBridge.syncGeneration(), previewRevision);
         GlobalStation stop = waypoint ? (preview == null ? null : preview.station()) : destination;
         int direction = destination != null ? (nav.destinationBehindTrain ? -1 : 1) : 0;
         boolean forward = direction == 0 ? cabDirection >= 0 : direction > 0;
@@ -553,7 +447,7 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
         publishWaysideAspects(dim, trainId, scan.signals, scan.sections);
         // The live destination distance belongs to the waypoint, never to the scheduled stop beyond it.
         var arrival = waypoint ? null : stationObservation(stop, nav.distanceToDestination);
-        double limit = CreateShadowTrainManager.cachedSpeedLimitKmh(trainId, shadow, sim);
+        double limit = shadow.lineSpeedLimitKmh();
         return new RouteObservation(
                 scan.target(waypoint, nav.distanceToDestination),
                 stationLabel(shadow, schedule, stop, waypoint),
@@ -680,45 +574,5 @@ public final class CreateSignalDispatchBridge implements ExternalDispatchFeed {
             return true;
         }
         return CreateOccupancyBridge.isGroupOccupiedByOther(group, selfTrainId);
-    }
-
-    private static double pointArcLengthOnHexieEdge(
-            String dim, long hexieEdgeId, CreateEdgeRef ref, TrackEdgePoint point) {
-        TrackNetwork net = NeoForgeHexieServerState.trackNetwork(dim);
-        double hexieLen = (net != null && net.hasEdge(hexieEdgeId))
-                ? net.arcLength(hexieEdgeId).length()
-                : ref.edge().getLength();
-        return pointArcLengthOnHexieEdge(ref, hexieLen, point);
-    }
-
-    private static double pointArcLengthOnHexieEdge(CreateEdgeRef ref, double hexieEdgeLen, TrackEdgePoint point) {
-        double createLen = ref.edge().getLength();
-        if (!Double.isFinite(createLen) || createLen <= 1e-9 || !Double.isFinite(hexieEdgeLen) || hexieEdgeLen <= 0.0) {
-            return 0.0;
-        }
-        double createPos = point.getLocationOn(ref.edge());
-        double canonicalPos = ref.edgeInverted() ? (createLen - createPos) : createPos;
-        double frac = Math.clamp(canonicalPos / createLen, 0.0, 1.0);
-        return frac * hexieEdgeLen;
-    }
-
-    static boolean isCreateSignal(long signalId) {
-        return (signalId & SIGNAL_ID_TAG_MASK) == CREATE_SIGNAL_ANCHOR_TAG;
-    }
-
-    private static long packSignalAnchorId(UUID signalUuid, Direction facing) {
-        long h = SIGNAL_SEED;
-        if (signalUuid != null) {
-            h = mix64(h ^ signalUuid.getMostSignificantBits());
-            h = mix64(h ^ signalUuid.getLeastSignificantBits());
-        }
-        h = mix64(h ^ (facing == Direction.FORWARD ? 1L : 2L));
-        return CREATE_SIGNAL_ANCHOR_TAG | (h & ~SIGNAL_ID_TAG_MASK);
-    }
-
-    private static long mix64(long z) {
-        z = (z ^ (z >>> 30)) * 0xBF58_476D_1CE4_E5B9L;
-        z = (z ^ (z >>> 27)) * 0x94D0_49BB_1331_11EBL;
-        return z ^ (z >>> 31);
     }
 }

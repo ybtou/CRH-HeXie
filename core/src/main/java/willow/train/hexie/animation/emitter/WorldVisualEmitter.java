@@ -725,7 +725,7 @@ public final class WorldVisualEmitter {
         active.values().forEach(a -> a.emitter.clear());
         lastAnimStructureValid = false;
         lastAnimHadInterp = false;
-        SceneTxnQueue.clearSource(RenderSubmission.SOURCE_WORLD_ANIM);
+        SceneTxnQueue.clearSource(animSourceId);
     }
 
     public void clear() {
@@ -742,6 +742,6 @@ public final class WorldVisualEmitter {
         lastAnimStructureValid = false;
         lastAnimHadInterp = false;
         lastAnimGroupCount = 0;
-        SceneTxnQueue.clearSource(RenderSubmission.SOURCE_WORLD_ANIM);
+        SceneTxnQueue.clearSource(animSourceId);
     }
 }
